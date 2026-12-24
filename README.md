@@ -2,6 +2,8 @@
 
 Change your voice live, trigger soundboard clips from a game, and send the mix to Discord through VB-CABLE. Built-in effects run locally. You can also import a compatible RVC v2 model and use it offline.
 
+**[Try the live demo](https://voice-changer.cadenscharpf.com/)** to hear eight voice effects in your browser using a sample or your own recording. Your audio stays on your device.
+
 ![VoiceChanger with the Robot preset selected and microphone stopped](docs/voices.png)
 
 ## Run from source
