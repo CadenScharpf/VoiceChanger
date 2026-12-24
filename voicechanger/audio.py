@@ -10,7 +10,7 @@ import numpy as np
 import sounddevice as sd
 
 from .effects import Tone
-from .quality import Gain, limit_mix, playback_delay
+from .quality import Gain, assess_buffer, limit_mix, playback_delay
 from .runtime import BLOCKS, MS
 
 RATE = 48000
@@ -61,28 +61,32 @@ def _ticks(runtime):
 
 
 class _Gate:
-    """Peak gate with a hold and short release to preserve word endings."""
+    """Open immediately, then keep quieter consonants without adding lookahead."""
+
+    # Once speech begins, allow peaks 4 dB below the opening threshold.
+    # Hold for 120 ms after the last such peak and release over 60 ms.
+    _sustain = 10 ** (-4 / 20)
+    _hold_ticks = 12
+    _release_ticks = 6
 
     def __init__(self):
         self.hold = 0
-        self.level = 0.0
+        self.release = 0
 
     def process(self, x, threshold):
-        if threshold <= -90:
-            self.level = 1.0
-            return x
-        if np.max(np.abs(x)) >= 10 ** (threshold / 20):
-            self.hold = 10
-            self.level = 1.0
+        cutoff = 10 ** (threshold / 20) * (self._sustain if self.release else 1)
+        if threshold <= -90 or np.max(np.abs(x)) >= cutoff:
+            self.hold = self._hold_ticks
+            self.release = self._release_ticks
             return x
         if self.hold:
             self.hold -= 1
             return x
-        if not self.level:
+        if not self.release:
             return np.zeros_like(x)
-        before = self.level
-        self.level = max(0.0, before - 0.25)
-        return x * np.linspace(before, self.level, len(x), dtype="f")
+        before = self.release / self._release_ticks
+        self.release -= 1
+        return x * np.linspace(before, self.release / self._release_ticks, len(x), dtype="f")
 
 
 class Live:
@@ -101,6 +105,8 @@ class Live:
         self.input_level = self.output_level = 0.0
         self.times = deque(maxlen=100)
         self.misses = 0
+        self.output_underruns = 0
+        self._dropouts = deque(maxlen=2048)
         self.inbox = queue.Queue(maxsize=self.ticks + 3)
         self.outbox = deque(maxlen=self.ticks * 2 + 4)
         self.recovery = 0.0
@@ -115,15 +121,31 @@ class Live:
         self.thread = None
         self.last_input = self.last_output = 0.0
 
-    def switch(self, runtime):
+    def _miss(self):
+        self.misses += 1
+        self._dropouts.append(time.perf_counter())
+
+    def performance(self):
+        """Recent timings and dropouts for this voice, without blocking callbacks."""
+        cutoff = time.perf_counter() - 10
+        recent = sum(t >= cutoff for t in tuple(self._dropouts))
+        return assess_buffer(10 * self.ticks, tuple(self.times), misses=recent)
+
+    def switch(self, runtime, *, settings=None):
         """Keep devices and clip playback running. The caller owns both runtimes."""
+        settings = dict(settings or {})
+        if settings.keys() - {"pitch", "gain", "strength", "brightness", "gate_db"}:
+            raise ValueError("Unknown voice setting")
         with self._swap:
+            for key, value in settings.items():
+                setattr(self, key, value)
             self.runtime = runtime
             self.ticks = _ticks(runtime)
             self.inbox = queue.Queue(maxsize=self.ticks + 3)
             self.outbox = deque(maxlen=self.ticks * 2 + 4)
             self.recovery = 0.0
             self.times.clear()
+            self._dropouts.clear()
             self.flush()
 
     def start(self, mic, destination, *, send=False, inject=False):
@@ -167,14 +189,14 @@ class Live:
         if not self.active or self.muted:
             return
         if status:
-            self.misses += 1
+            self._miss()
         # Mono microphones are sometimes exposed as stereo with an empty right side.
         x = data[:, 0].copy()
         self.input_level = max(float(np.max(np.abs(x))), self.input_level * 0.89)
         try:
             self.inbox.put_nowait((ticket, x, self.last_input))
         except queue.Full:
-            self.misses += 1
+            self._miss()
             self.flush()
 
     def _process(self):
@@ -197,14 +219,13 @@ class Live:
                         continue
                     runtime, ticks = self.runtime, self.ticks
                     outbox = self.outbox
-                parts.append(gate.process(part, self.gate_db))
+                    pitch, strength, gate_db = self.pitch, self.strength, self.gate_db
+                parts.append(gate.process(part, gate_db))
                 if len(parts) < ticks:
                     continue
                 t = time.perf_counter()
                 try:
-                    converted = runtime.process(
-                        np.concatenate(parts), ticket, self.pitch, self.strength
-                    )
+                    converted = runtime.process(np.concatenate(parts), ticket, pitch, strength)
                 except Exception:
                     if ticket != self.ticket:
                         continue
@@ -215,7 +236,7 @@ class Live:
                     continue
                 elapsed = 1000 * (time.perf_counter() - t)
                 if time.perf_counter() - when > 0.175:
-                    self.misses += 1
+                    self._miss()
                     self.flush()
                     continue
                 if converted.shape != (ticks * TICK,) or not np.isfinite(converted).all():
@@ -235,7 +256,7 @@ class Live:
                         outbox.popleft()
                     except IndexError:
                         break
-                    self.misses += 1
+                    self._miss()
                 if not self.primed and not outbox:
                     history = (
                         list(self.times)[-48:]
@@ -264,7 +285,7 @@ class Live:
             ticket, x = self.outbox.popleft()
         except IndexError:
             if not self.quiet:
-                self.misses += 1
+                self._miss()
                 if self.ticks > 1:
                     self.recovery = min(0.012, self.recovery + 0.004)
             self.primed = False
@@ -294,6 +315,7 @@ class Live:
 
     def play(self, out, frames, timing, status):
         self.last_output = time.perf_counter()
+        self._check_output(status)
         voice = self._voice()
         if self.sending and self.hear_self and voice is not None:
             self._monitor.append(voice)
@@ -302,6 +324,7 @@ class Live:
 
     def monitor(self, out, frames, timing, status):
         """Independent local clip cursor. Only processed mic frames can be heard."""
+        self._check_output(status)
         voice = None
         if self.hear_self:
             try:
@@ -311,6 +334,11 @@ class Live:
         else:
             self._monitor.clear()
         self._mix(out, frames, "local", voice)
+
+    def _check_output(self, status):
+        if self.active and status and status.output_underflow:
+            self.output_underruns += 1
+            self._miss()
 
     def flush(self):
         self.ticket = next(TICKETS)

@@ -1,9 +1,9 @@
 """Small monochrome controls, drawn at high DPI for the Windows desktop."""
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QIcon, QPainter, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-
+from PySide6.QtWidgets import QComboBox
 
 SHAPES = {
     "headphones": "M3 16v-4a9 9 0 0 1 18 0v4 M3 14h4v7H5q-2 0-2-2z M21 14h-4v7h2q2 0 2-2z",
@@ -29,3 +29,15 @@ def symbol(name, color="#c6cada"):
     QSvgRenderer(svg.encode()).render(p)
     p.end()
     return QIcon(pixmap)
+
+
+class DeviceBox(QComboBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor("#babdd0"), 1.6))
+        x, y = self.width() - 16, self.height() // 2
+        painter.drawLine(x - 4, y - 2, x, y + 2)
+        painter.drawLine(x, y + 2, x + 4, y - 2)
+        painter.end()

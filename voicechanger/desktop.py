@@ -1,21 +1,23 @@
 """Windows desktop integration. Global keys never register for a plain letter."""
 
 import ctypes
-from ctypes import wintypes
-from pathlib import Path
 import subprocess
 import sys
+from ctypes import wintypes
+from pathlib import Path
 
 from PySide6.QtCore import QAbstractNativeEventFilter, Qt, QTimer
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
+    QFrame,
     QKeySequenceEdit,
     QLabel,
-    QVBoxLayout,
     QMenu,
     QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
 )
 
 DEFAULT_KEYS = {"panic": "Ctrl+Alt+Backspace", "mute": "Ctrl+Alt+M", "silence": "Ctrl+Alt+S"}
@@ -179,9 +181,78 @@ def install_tray(window):
         lambda why: (
             window.restore()
             if why
-            in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick)
+            in (
+                QSystemTrayIcon.ActivationReason.Trigger,
+                QSystemTrayIcon.ActivationReason.DoubleClick,
+            )
             else None
         )
     )
     tray.show()
     return tray
+
+
+class GameOverlay(QWidget):
+    """Noninteractive desktop window for windowed and borderless games."""
+
+    def __init__(self):
+        flags = (
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.WindowTransparentForInput
+        )
+        super().__init__(None, flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        self.setFixedWidth(268)
+        frame = QFrame()
+        frame.setObjectName("overlay")
+        frame.setStyleSheet(
+            "#overlay {background:rgba(22,23,36,236);border:1px solid #514c66;border-radius:13px;}"
+        )
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.addWidget(frame)
+        inner = QVBoxLayout(frame)
+        inner.setContentsMargins(15, 11, 15, 11)
+        inner.setSpacing(5)
+        self.route, self.voice, self.clips = QLabel(), QLabel(), QLabel()
+        for line in (self.route, self.voice, self.clips):
+            line.setTextFormat(Qt.TextFormat.PlainText)
+            inner.addWidget(line)
+        self.voice.setStyleSheet("color:#faf9ff; font-size:17px; font-weight:600;")
+        self.clips.setStyleSheet("color:#d1cae9; font-size:13px;")
+        self.last = None
+
+    def display(self, screen, corner, route, voice, clips, muted):
+        bounds = screen.availableGeometry()
+        state = (bounds, corner, route, voice, clips, muted)
+        if self.last == state and self.isVisible():
+            return
+        self.last = state
+        color = "#ffa3af" if muted else "#85e4ce" if "Sending" in route else "#cdb6ff"
+        self.route.setStyleSheet(f"color:{color}; font-size:13px; font-weight:600;")
+        self.route.setText(route)
+        for label, text in ((self.voice, voice), (self.clips, clips)):
+            label.setText(
+                "\n".join(
+                    label.fontMetrics().elidedText(line, Qt.TextElideMode.ElideRight, 232)
+                    for line in text.splitlines()
+                )
+            )
+        self.clips.setVisible(bool(clips))
+        # Resolve all rows before anchoring the bottom corners. The parent
+        # layout may still have the previous pad count until the next event.
+        height = 29 + self.route.sizeHint().height() + self.voice.sizeHint().height()
+        if clips:
+            height += 5 + self.clips.sizeHint().height()
+        self.setFixedHeight(height)
+        x = bounds.left() + 20 if "left" in corner else bounds.right() - self.width() - 20
+        y = bounds.top() + 20 if "Top" in corner else bounds.bottom() - self.height() - 20
+        self.move(x, y)
+        if not self.isVisible():
+            self.show()

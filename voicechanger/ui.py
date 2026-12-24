@@ -1,65 +1,88 @@
 """Local Windows voice changer. Routes stay disarmed until the user presses a button."""
 
-from concurrent.futures import ThreadPoolExecutor
-import math
+import hashlib
 import json
+import math
 import queue
-import threading
-from pathlib import Path
 import shutil
-
 import subprocess
 import sys
-import hashlib
-from PySide6.QtCore import Qt, QSize, QTimer, QRectF, QFileSystemWatcher, QStandardPaths, QEvent
+import threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import uuid4
+
+from PySide6.QtCore import (
+    QEvent,
+    QFileSystemWatcher,
+    QRectF,
+    QSize,
+    QStandardPaths,
+    Qt,
+    QTimer,
+)
+from PySide6.QtGui import (
+    QColor,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
-    QStackedWidget,
-    QScrollArea,
+    QApplication,
     QButtonGroup,
-    QSystemTrayIcon,
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QSpinBox,
-)
-from .board import Board
-from .board_ui import BoardPage
-from .effects import EFFECTS, EffectRuntime
-from .desktop import BindDialog, WindowsHooks, DEFAULT_KEYS, login, install_tray, parse_key
-from .tiles import VoiceTile
-from .icons import symbol
-from .quality import limit_mix
-from .audio import stream_options
-
-from PySide6.QtGui import QColor, QPainter, QPen, QLinearGradient, QPixmap, QIcon, QShortcut
-from PySide6.QtWidgets import (
-    QApplication,
     QMainWindow,
-    QWidget,
-    QLabel,
-    QVBoxLayout,
-    QHBoxLayout,
-    QGridLayout,
-    QPushButton,
-    QComboBox,
-    QFileDialog,
-    QInputDialog,
-    QSlider,
+    QMenu,
     QMessageBox,
     QProgressBar,
-    QFrame,
-    QDialog,
-    QLineEdit,
-    QCheckBox,
-    QDialogButtonBox,
-    QMenu,
+    QPushButton,
+    QScrollArea,
     QSizePolicy,
+    QSlider,
+    QSpinBox,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
 )
 
-from .audio import Live, devices
-from .library import install, voices, title, metadata, write_json, HOME
-from .runtime import Runtime, MS, BLOCKS
-
+from . import __version__
+from .audio import Live, devices, stream_options
+from .board import Board
+from .board_ui import BoardPage
+from .desktop import (
+    DEFAULT_KEYS,
+    BindDialog,
+    GameOverlay,
+    WindowsHooks,
+    install_tray,
+    login,
+    parse_key,
+)
+from .effects import EFFECTS, EffectRuntime, passes_natural, pitch_range
+from .icons import DeviceBox, symbol
+from .library import HOME, install, metadata, title, voices, write_json
+from .quality import assess_buffer, limit_mix
+from .routecheck import CableCheck
+from .runtime import BLOCKS, MS, Runtime
+from .tiles import VoiceTile, artwork
 
 STYLE = """
 QWidget {color:#eceef5; font: 14px 'Segoe UI';}
@@ -182,8 +205,8 @@ class Banner(QWidget):
     def __init__(self):
         super().__init__()
         self.setFixedHeight(106)
-        self.level = 0.0
-        self.phase = 0.0
+        self.levels = deque(maxlen=20)
+        self.image = QPixmap()
         stack = QVBoxLayout(self)
         stack.setContentsMargins(16, 12, 16, 12)
         stack.setSpacing(1)
@@ -198,23 +221,26 @@ class Banner(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w = self.width()
         fill = QLinearGradient(0, 0, w, 70)
-        fill.setColorAt(0, QColor("#292540"))
-        fill.setColorAt(0.6, QColor("#2b2648"))
-        fill.setColorAt(1, QColor("#202e40"))
+        fill.setColorAt(0, QColor("#292442"))
+        fill.setColorAt(0.6, QColor("#393057"))
+        fill.setColorAt(1, QColor("#365075"))
         p.setBrush(fill)
         p.setPen(Qt.PenStyle.NoPen)
         p.drawRoundedRect(QRectF(self.rect()), 15, 15)
-        for i in range(22):
-            f = i / 21
-            color = QColor.fromRgbF(0.76 - 0.39 * f, 0.61 + 0.28 * f, 0.99 - 0.17 * f, 0.86)
-            h = 2 + math.sin(f * math.pi) ** 1.6 * (
-                16
-                + 6 * math.sin(i * 0.43 + self.phase)
-                + 11 * math.cos(i * 0.8 - self.phase)
-                + self.level * 12
-            )
-            p.setPen(QPen(color, 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            p.drawLine(w - 127 + 5 * i, 53 - int(h), w - 127 + 5 * i, 53 + int(h))
+        if not self.image.isNull():
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            p.drawPixmap(w - 104, 8, 90, 90, self.image)
+        for i in range(20):
+            f = i / 19
+            color = QColor.fromRgbF(0.76 - 0.39 * f, 0.61 + 0.28 * f, 0.99 - 0.17 * f, 0.82)
+            if self.levels:
+                peak = self.levels[i] if i < len(self.levels) else 0
+                h = 1 + int(21 * min(1, math.sqrt(peak)))
+            else:
+                h = 1 + int(math.sin(f * math.pi) * (10 + 6 * math.cos(i * 1.6) + 4 * math.sin(i)))
+            x = w - (128 if self.image.isNull() else 181) + i * 4
+            p.setPen(QPen(color, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(x, 52 - h, x, 52 + h)
         p.end()
 
 
@@ -253,40 +279,38 @@ def clear_layout(layout):
             obj.widget().deleteLater()
 
 
-class DeviceBox(QComboBox):
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor("#babdd0"), 1.6))
-        x, y = self.width() - 16, self.height() // 2
-        painter.drawLine(x - 4, y - 2, x, y + 2)
-        painter.drawLine(x, y + 2, x + 4, y - 2)
-        painter.end()
-
-
 def tune_buffer(folder, strength, cancelled, progress):
-    """Prefer the shortest block with at least 15% spare time across six warm blocks."""
+    """Try progressively longer buffers with the current retrieval blend."""
     for duration in BLOCKS:
         if cancelled():
             raise InterruptedError("Cancelled.")
         progress(f"Testing {duration} ms on this PC…")
-        engine = Runtime(folder, cancelled, ms=duration, strength=strength)
-        if max(engine.timings) <= duration * 0.85 or duration == BLOCKS[-1]:
+        engine = Runtime(folder, cancelled, ms=duration, strength=strength, benchmark_blocks=32)
+        if assess_buffer(duration, engine.timings).stable or duration == BLOCKS[-1]:
             return engine
         engine.close()
+
+
+@dataclass
+class Selection:
+    key: str
+    runtime: object
+    settings: dict
 
 
 class Main(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("VoiceChanger")
+        self.setWindowTitle(f"VoiceChanger  {__version__}")
         self.setWindowIcon(icon())
-        self.resize(1080, 664)
+        self.resize(1120, 704)
         self.setMinimumSize(916, 615)
         self.setAcceptDrops(True)
         self.runtime = self.cached = self.live = self.pending = self.job = None
         self.key = self.idle = self.tray = self.hooks = None
+        self.before = self.overlay = self.probe = None
+        self.pending_settings = None
+        self.diagnostics_tick = 0
         self.sending = self.calibrating = self.closing = False
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.messages = queue.SimpleQueue()
@@ -301,6 +325,7 @@ class Main(QMainWindow):
         except (OSError, ValueError):
             self.pref = {}
         self.keys = self.pref.get("keys", DEFAULT_KEYS.copy())
+        self.snapshots = self.pref.setdefault("snapshots", {})
         self.failures = {}
         self.board = Board(HOME)
         self.block_ms = self.pref.get("block_ms", MS)
@@ -349,7 +374,9 @@ class Main(QMainWindow):
                 ("Settings", "settings"),
             )
         ):
-            btn = button(name, lambda checked=False, i=i: self.navigate(i), "nav" if i < 2 else "tool")
+            btn = button(
+                name, lambda checked=False, i=i: self.navigate(i), "nav" if i < 2 else "tool"
+            )
             btn.setIcon(symbol(shape))
             btn.setIconSize(QSize(18, 18))
             btn.setAccessibleName(name)
@@ -404,6 +431,8 @@ class Main(QMainWindow):
         self.mute = button("Mute mic", self.toggle_mute, "mute")
         self.mute.setToolTip("Mute only your voice. Clips can still play.")
         self.stop = button("Stop all", self.disarm, "stop")
+        self.setup = button("Discord setup", lambda: self.navigate(3), "link")
+        self.setup.setToolTip("Choose devices and check the virtual cable")
         self.stop.setToolTip("Stop microphone and soundboard (Esc)")
         for item in (self.preview, self.send, self.mute):
             item.setCheckable(True)
@@ -416,6 +445,7 @@ class Main(QMainWindow):
         col.addWidget(self.status)
         line = row(
             left,
+            self.setup,
             self.cancel_btn,
             self.clip_stop,
             self.hear,
@@ -498,8 +528,8 @@ class Main(QMainWindow):
             item.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         rv.addWidget(self.banner)
         body, tv = page()
-        tv.setContentsMargins(22, 16, 22, 19)
-        tv.setSpacing(13)
+        tv.setContentsMargins(18, 10, 18, 14)
+        tv.setSpacing(9)
         self.fine = button("Fine-tune", self.show_tuning, "link")
         self.fine.setCheckable(True)
         self.fine.setIcon(symbol("sliders", "#cabaff"))
@@ -508,7 +538,9 @@ class Main(QMainWindow):
         self.manage.setAccessibleName("Voice options")
         self.manage.setToolTip("Artwork, favorite, shortcuts and voice options")
         self.extra = button("Edit effect", self.edit_effect, "small")
-        tv.addLayout(row(self.fine, None, self.reset, self.manage))
+        self.snap = button("Snapshots", self.snapshot_menu, "link")
+        self.snap.setToolTip("Save this tuning or recall a named voice snapshot")
+        tv.addLayout(row(self.fine, None, self.snap, self.reset, self.manage))
         self.groups = {}
         self.dials, self.dial_layout = page()
         self.dial_layout.setSpacing(10)
@@ -545,6 +577,12 @@ class Main(QMainWindow):
         self.check.setToolTip(
             "Record four seconds and compare your original and changed voice privately"
         )
+        self.changes, change_box = page()
+        self.apply_voice = button("Apply", self.apply_draft, "add")
+        self.revert = button("Cancel", self.cancel_draft, "small")
+        change_box.addLayout(row(self.revert, self.apply_voice))
+        self.changes.hide()
+        tv.addWidget(self.changes)
         tv.addWidget(self.check)
         rv.addWidget(body, 1)
         split.addWidget(right)
@@ -560,6 +598,7 @@ class Main(QMainWindow):
         self.fine.setText("Back to basics" if advanced else "Fine-tune")
         self.fine.setIcon(symbol("back" if advanced else "sliders", "#cabaff"))
         self.reset.setVisible(advanced)
+        self.snap.setVisible(not advanced)
         ai = self.key in getattr(self, "paths", {})
         visible = {"pitch", "gain"}
         if advanced:
@@ -582,7 +621,15 @@ class Main(QMainWindow):
         self.refresh = button("Rescan", self.scan, "small")
         self.link = label("", "number")
         self.driver = button("Finish audio setup", self.setup_driver, "small")
-        rv.addLayout(row(label("AUDIO ROUTING", "section"), None, self.link, self.driver, self.refresh))
+        rv.addLayout(
+            row(
+                label("1    CHOOSE YOUR DEVICES", "section"),
+                None,
+                self.link,
+                self.driver,
+                self.refresh,
+            )
+        )
         grid = QGridLayout()
         grid.setHorizontalSpacing(16)
         grid.setVerticalSpacing(9)
@@ -591,10 +638,42 @@ class Main(QMainWindow):
         for i, (combo, name) in enumerate(((self.mic, "Microphone"), (self.monitor, "Headphones"))):
             combo.setAccessibleName(name)
             combo.setMinimumContentsLength(10)
-            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setSizeAdjustPolicy(
+                DeviceBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
             combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             grid.addWidget(label(name, "sub"), i, 0)
             grid.addWidget(combo, i, 1)
+        rv.addLayout(grid)
+        self.private_check = button("Mic check", self.checkup, "small")
+        rv.addLayout(
+            row(
+                label("Keep Windows playback on headphones. Try your mic privately.", "sub"),
+                None,
+                self.private_check,
+            )
+        )
+        layout.addWidget(route)
+        discord, dv = card()
+        self.cable_check = button("Test cable with Spring", self.test_cable, "small")
+        dv.addLayout(row(label("2    CONNECT DISCORD", "section"), None, self.cable_check))
+        self.hint = label("", "sub")
+        self.hint.setWordWrap(True)
+        dv.addWidget(self.hint)
+        self.probe_status = label("", "number")
+        self.probe_status.setWordWrap(True)
+        self.probe_status.hide()
+        dv.addWidget(self.probe_status)
+        instructions = label(
+            "Leave calls before testing. The test sends the Spring clip to the cable with your microphone off. "
+            "Then use Send to Discord and Discord’s Mic Test with Hear myself off.",
+            "sub",
+        )
+        instructions.setWordWrap(True)
+        dv.addWidget(instructions)
+        layout.addWidget(discord)
+        performance, pv = card()
+        pv.addWidget(label("PERFORMANCE", "section"))
         self.buffer = DeviceBox()
         self.optimize = button("Auto-tune", self.tune, "small")
         self.optimize.setToolTip(
@@ -605,27 +684,19 @@ class Main(QMainWindow):
             self.buffer.addItem(f"{ms} ms", ms)
         self.buffer.setCurrentIndex(BLOCKS.index(self.block_ms))
         self.buffer.activated.connect(self.change_buffer)
-        grid.addWidget(label("AI buffer", "sub"), 2, 0)
-        grid.addLayout(
+        pv.addLayout(
             row(
+                label("AI buffer", "sub"),
                 self.buffer,
                 self.optimize,
-                label("Try a larger buffer if audio breaks up.", "sub"),
+                label("Run Auto-tune with your game open.", "sub"),
                 None,
-            ),
-            2,
-            1,
+            )
         )
-        rv.addLayout(grid)
-        self.hint = label(
-            "Discord   /   Voice & Video   /   Input Device   →   CABLE Output (VB-Audio Virtual Cable)",
-            "sub",
-        )
-        rv.addWidget(self.hint)
         self.diagnostics = label("", "sub")
         self.diagnostics.setWordWrap(True)
-        rv.addWidget(self.diagnostics)
-        layout.addWidget(route)
+        pv.addWidget(self.diagnostics)
+        layout.addWidget(performance)
         settings, sv = card()
         sv.addWidget(label("DESKTOP", "section"))
         self.startup = QCheckBox("Start in the system tray when I sign in to Windows")
@@ -634,6 +705,18 @@ class Main(QMainWindow):
         self.watch = QCheckBox("Look for new RVC ZIP and PTH files in Downloads")
         self.minimize.setChecked(bool(self.pref.get("minimize")))
         self.watch.setChecked(bool(self.pref.get("watch")))
+        self.overlay_enabled = QCheckBox("Show game overlay when audio is active")
+        self.overlay_enabled.setToolTip("Click-through status for windowed and borderless games")
+        self.overlay_enabled.setChecked(bool(self.pref.get("overlay")))
+        self.corner = DeviceBox()
+        self.corner.setAccessibleName("Overlay position")
+        self.corner.addItems(["Top right", "Top left", "Bottom right", "Bottom left"])
+        self.corner.setCurrentText(self.pref.get("corner", "Top right"))
+        self.corner.setEnabled(self.overlay_enabled.isChecked())
+        self.overlay_enabled.toggled.connect(self.corner.setEnabled)
+        self.overlay_enabled.toggled.connect(self.save)
+        self.corner.currentIndexChanged.connect(self.save)
+        sv.addLayout(row(self.overlay_enabled, None, self.corner))
         for item in (self.startup, self.minimize, self.watch):
             sv.addWidget(item)
         self.watcher = QFileSystemWatcher(self)
@@ -694,7 +777,12 @@ class Main(QMainWindow):
         self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
         for i, k in enumerate(items):
             tile = VoiceTile(
-                k, self.names[k], self.keys.get("voice:" + k, ""), k == self.key, k in fav, self.art(k)
+                k,
+                self.names[k],
+                self.keys.get("voice:" + k, ""),
+                k == self.key,
+                k in fav,
+                self.art(k),
             )
             tile.clicked.connect(lambda checked=False, key=k: self.choose(key))
             tile.favorite.connect(lambda key=k: self.favorite(key))
@@ -728,10 +816,75 @@ class Main(QMainWindow):
         self.save()
         self.draw_tiles()
 
+    def new_snapshot(self):
+        if not self.runtime:
+            return
+        title, ok = QInputDialog.getText(
+            self,
+            "Save snapshot",
+            "Name this version of " + self.names[self.key],
+            text=self.names[self.key]
+            + " "
+            + str(1 + sum(item["key"] == self.key for item in self.snapshots.values())),
+        )
+        if ok and title.strip():
+            ident = uuid4().hex
+            self.snapshots[ident] = dict(
+                name=title.strip()[:48], key=self.key, settings=self.tuning()
+            )
+            self.save()
+            self.show_shortcuts()
+            self.snapshot_menu()
+
+    def remove_snapshot(self, ident):
+        self.snapshots.pop(ident, None)
+        key = "snapshot:" + ident
+        if self.hooks:
+            self.hooks.register(key, "")
+        self.keys.pop(key, None)
+        self.failures.pop(key, None)
+        self.save()
+        self.show_shortcuts()
+
+    def snapshot_menu(self):
+        menu = QMenu(self)
+        menu.addAction("Save current tuning…", self.new_snapshot)
+        for ident, item in self.snapshots.items():
+            if item["key"] not in self.names:
+                continue
+            action = "snapshot:" + ident
+            text = item["name"] + "   ·   " + self.names[item["key"]]
+            sub = menu.addMenu(text.replace("&", "&&"))
+            sub.addAction(
+                "Load snapshot",
+                lambda checked=False, s=item: self.choose(s["key"], settings=s["settings"]),
+            )
+            sub.addAction(
+                self.keys.get(action, "Assign shortcut…"),
+                lambda checked=False, a=action: self.bind(a),
+            )
+            sub.addSeparator()
+            sub.addAction(
+                "Remove snapshot", lambda checked=False, i=ident: self.confirm_remove_snapshot(i)
+            )
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(self.snap.mapToGlobal(self.snap.rect().bottomLeft()))
+
+    def confirm_remove_snapshot(self, ident):
+        if (
+            QMessageBox.question(
+                self, "Remove snapshot", "Remove this saved tuning and its shortcut?"
+            )
+            == QMessageBox.StandardButton.Yes
+        ):
+            self.remove_snapshot(ident)
+
     def menu(self, key, pos=None):
         if not key or self.pending or self.calibrating:
             return
         menu = QMenu(self)
+        if key == self.key:
+            menu.addAction("Save snapshot…", self.new_snapshot)
         menu.addAction("Change shortcut…", lambda: self.bind("voice:" + key))
         menu.addAction(
             "Remove favorite" if key in self.pref.get("favorites", []) else "Add favorite",
@@ -747,7 +900,7 @@ class Main(QMainWindow):
             attach = menu.addAction("Attach index as new voice…")
             remove = menu.addAction("Remove local copy…")
             for action in (remove, attach):
-                action.setEnabled(not self.live)
+                action.setEnabled(not self.live and not self.before)
         chosen = menu.exec(pos or self.manage.mapToGlobal(self.manage.rect().bottomLeft()))
         menu.deleteLater()
         if not chosen:
@@ -811,6 +964,9 @@ class Main(QMainWindow):
                 shutil.rmtree(path)
                 self.art(key).unlink(missing_ok=True)
                 self.pref.pop(key, None)
+                for ident, item in list(self.snapshots.items()):
+                    if item["key"] == key:
+                        self.remove_snapshot(ident)
                 for group in ("favorites", "recent"):
                     self.pref[group] = [i for i in self.pref.get(group, []) if i != key]
                 self.keys.pop("voice:" + key, None)
@@ -823,7 +979,9 @@ class Main(QMainWindow):
             self.status.setText(str(e)[:190])
 
     def candidates(self):
-        root = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation))
+        root = Path(
+            QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        )
         try:
             found = [
                 p
@@ -950,27 +1108,32 @@ class Main(QMainWindow):
             v.addLayout(row(label(name), None, box))
         v.addLayout(row(None, button("Cancel", dlg.reject), button("Apply", dlg.accept, "primary")))
         if dlg.exec():
+            self.stage_tuning()
             changed = {k: box.value() / s for k, (box, s) in boxes.items()}
             if stages:
-                changed["chain"] = [s.currentData() for s in stages if s.currentData()] or ["natural"]
+                changed["chain"] = [s.currentData() for s in stages if s.currentData()] or [
+                    "natural"
+                ]
             self.runtime.set_params(changed)
+            self.set_values(self.values())
             self.save()
 
     def describe(self):
         if self.key not in self.names:
             return
         name = self.names[self.key]
-        self.current.setText(
-            self.current.fontMetrics().elidedText("·   " + name, Qt.TextElideMode.ElideRight, 144)
-        )
+        self.banner.image = artwork(self.key, self.art(self.key))
+        self.banner.update()
         self.banner.name.setText(
             self.banner.name.fontMetrics().elidedText(
-                name, Qt.TextElideMode.ElideRight, max(172, self.banner.width() - 145)
+                name,
+                Qt.TextElideMode.ElideRight,
+                max(103, self.banner.width() - (150 if self.banner.image.isNull() else 191)),
             )
         )
         self.banner.name.setToolTip(name)
         ai = self.key in self.paths
-        self.banner.tag.setText("AI VOICE" if ai else "BUILT-IN VOICE")
+        self.banner.tag.setText("DRAFT" if self.before else "AI VOICE" if ai else "BUILT-IN VOICE")
         if ai:
             data = metadata(self.paths[self.key])
             self.banner.info.setText("Runs on this PC")
@@ -995,7 +1158,9 @@ class Main(QMainWindow):
                 }.get(self.key, "Live effect")
             )
             self.banner.setToolTip("Processes 10 ms at a time")
+        self.voice_detail = self.banner.info.text()
         self.show_tuning()
+        self.show_bypass()
 
     def change_buffer(self):
         if self.live or self.pending:
@@ -1019,43 +1184,82 @@ class Main(QMainWindow):
         )
 
     def reset_voice(self):
+        self.stage_tuning()
         if self.key in EFFECTS:
             self.runtime.set_params(EffectRuntime(self.key).params)
         self.set_values({})
         self.save()
 
-    def set_values(self, values):
+    def set_values(self, values, *, switching=False):
         for k, name, lo, hi, default in TUNING:
             slider = self.controls[k][0]
             slider.blockSignals(True)
+            if k == "pitch":
+                lo, hi, self.base_pitch = pitch_range(self.key, self.effect_params())
+                slider.setRange(lo, hi)
             slider.setValue(values.get(k, default))
             slider.blockSignals(False)
-        self.adjust()
+        self.adjust(switching=switching)
 
     def values(self):
         return {k: s.value() for k, (s, t) in self.controls.items()}
 
-    def adjust(self, *args):
+    def effect_params(self):
+        return self.runtime.params if self.key in EFFECTS and self.runtime else None
+
+    def tuning(self):
+        data = self.values()
+        if self.key in EFFECTS:
+            data["params"] = self.runtime.params.copy()
+        return data
+
+    def show_bypass(self):
+        if not self.runtime:
+            return
+        natural = passes_natural(self.key, self.values()["pitch"], self.effect_params())
+        self.banner.info.setStyleSheet("color:#ffd28e;" if natural else "")
+        self.banner.info.setText(
+            "Natural voice passes through" if natural else getattr(self, "voice_detail", "")
+        )
+
+    def stream_settings(self):
+        return {
+            k: n if k in ("gate_db", "pitch") else n / 100.0
+            for k, n in self.values().items()
+            if k != "mix"
+        }
+
+    def adjust(self, *args, switching=False):
+        if args:
+            self.stage_tuning()
         for k, (slider, txt) in self.controls.items():
             n = slider.value()
+            base = getattr(self, "base_pitch", 0)
             txt.setText(
-                (f"{n:+} semitones" if n else "Original")
+                (
+                    f"{n:+}  ·  {base + n:+} st total"
+                    if base and n
+                    else f"{base:+} st preset"
+                    if base
+                    else f"{n:+} semitones"
+                    if n
+                    else "Original"
+                )
                 if k == "pitch"
                 else (f"{n} dB" if n > -90 else "Off")
                 if k == "gate_db"
                 else f"{n}%"
             )
-            if self.live and k != "mix":
-                setattr(self.live, k, n if k in ("gate_db", "pitch") else n / 100.0)
         if self.runtime and self.key in EFFECTS:
             self.runtime.set_params({"mix": self.controls["mix"][0].value() / 100})
+        if self.live and not switching and not (self.before and self.sending):
+            for k, value in self.stream_settings().items():
+                setattr(self.live, k, value)
+        self.show_bypass()
 
     def save(self, *args):
-        if self.runtime:
-            values = self.values()
-            if self.key in EFFECTS:
-                values["params"] = self.runtime.params
-            self.pref[self.key] = values
+        if self.runtime and not self.before:
+            self.pref[self.key] = self.tuning()
             self.pref["last"] = str(self.paths.get(self.key, self.key))
             self.pref["block_ms"] = self.block_ms
         if self.mic.currentText():
@@ -1067,6 +1271,8 @@ class Main(QMainWindow):
             hear_self=self.hear.isChecked(),
             minimize=self.minimize.isChecked(),
             watch=self.watch.isChecked(),
+            overlay=self.overlay_enabled.isChecked(),
+            corner=self.corner.currentText(),
         )
         try:
             write_json(self.settings, self.pref)
@@ -1074,32 +1280,57 @@ class Main(QMainWindow):
             self.status.setText(f"Settings could not be saved. {e}")
 
     def checkup(self):
-        if self.live or self.pending or not self.runtime:
+        if self.live or self.pending or self.before or self.probe or not self.runtime:
             return
         from .checkup import Checkup
 
         self.stop_clips()
         self.calibrating = True
         dlg = None
+        selection = None
+
+        def load_voice(key, cancelled):
+            if key in EFFECTS:
+                return EffectRuntime(key, self.pref.get(key, {}).get("params"))
+            return Runtime(self.paths[key], cancelled, ms=self.block_ms)
+
         try:
             dlg = Checkup(
-                self, self.mic.currentData(), self.monitor.currentData(), self.runtime, self.values()
+                self,
+                self.mic.currentData(),
+                self.monitor.currentData(),
+                self.runtime,
+                self.tuning(),
+                key=self.key,
+                voices=self.names,
+                preferences=self.pref,
+                load_voice=load_voice,
+                board_page=self.board_page,
             )
             self.comparison = dlg
             if dlg.exec():
-                self.set_values({**self.values(), **dlg.recommendation})
-                self.save()
+                key = dlg.selected_key
+                prior = self.tuning() if key == self.key else self.pref.get(key, {})
+                selection = (key, {**prior, **dlg.recommendation})
         finally:
             self.calibrating = False
             self.comparison = None
             if dlg:
                 dlg.deleteLater()
             self.sync()
+        if selection:
+            self.choose(selection[0], settings=selection[1])
 
     def device_changed(self, *args):
         if self.idle:
             self.stop_clips()
         self.save()
+        if not self.routed_to_cable:
+            self.hint.setText(
+                self.discord_route
+                + (self.monitor.currentText() or "your physical headphones")
+                + "."
+            )
         self.sync()
         if not self.pending and self.runtime:
             self.status.setText(self.ready_message())
@@ -1116,7 +1347,7 @@ class Main(QMainWindow):
     def scan(self):
         import sounddevice as sd
 
-        if self.live or self.calibrating or self.closing:
+        if self.live or self.calibrating or self.closing or self.probe:
             return
         self.stop_clips()
         for box in (self.mic, self.monitor):
@@ -1158,14 +1389,16 @@ class Main(QMainWindow):
             routed_to_cable = isinstance(default, str) and "cable input" in default
         except Exception:
             routed_to_cable = False
-        warning = (
-            "Windows playback is set to the cable. Switch to headphones to avoid sending desktop sound."
+        self.routed_to_cable = routed_to_cable
+        warning = "Windows playback is set to the cable. Switch to headphones to avoid sending desktop sound. "
+        listening = self.monitor.currentText() or "your physical headphones"
+        self.discord_route = (
+            "In Voice & Video, set Input to CABLE Output (VB-Audio Virtual Cable) and Output to "
         )
         self.hint.setText(
-            warning
-            if routed_to_cable
-            else "Discord   /   Voice & Video   /   Input Device   →   CABLE Output (VB-Audio Virtual Cable)"
+            (warning if routed_to_cable else "") + self.discord_route + listening + "."
         )
+        self.probe_status.hide()
         self.hint.setStyleSheet("color:#ffb780;" if routed_to_cable else "")
         self.tabs.button(3).setText("Settings  !" if routed_to_cable else "Settings")
         self.sync()
@@ -1175,26 +1408,49 @@ class Main(QMainWindow):
     def sync(self):
         busy = self.pending is not None
         active = self.live is not None
-        ready = bool(self.runtime and self.mic.currentData() is not None and not busy)
+        testing = self.probe is not None
+        ready = bool(
+            self.runtime and self.mic.currentData() is not None and not busy and not testing
+        )
+        draft = self.before is not None
+        self.setup.setVisible(not (active or busy or testing or self.pages.currentIndex() == 3))
+        self.changes.setVisible(draft)
+        self.apply_voice.setText("Apply live" if active and self.sending else "Apply voice")
+        self.apply_voice.setEnabled(not busy)
+        self.revert.setEnabled(not busy)
+        self.check.setVisible(not draft)
+        self.check.setEnabled(
+            ready and self.monitor.currentData() is not None and not active and not draft
+        )
+        self.private_check.setEnabled(self.check.isEnabled())
+        self.cable_check.setEnabled(
+            testing
+            or (not active and not busy and len(self.cable) == 2 and not self.routed_to_cable)
+        )
+        self.cable_check.setText("Stop cable test" if testing else "Test cable with Spring")
+        self.dials.setEnabled(not busy)
         self.preview.setEnabled(
             (ready and self.monitor.currentData() is not None) or (active and not self.sending)
         )
-        self.send.setEnabled((ready and len(self.cable) == 2) or (active and self.sending))
-        self.check.setEnabled(ready and self.monitor.currentData() is not None and not active)
-        self.mute.setEnabled(active)
-        self.stop.setEnabled(active or bool(self.board.active))
-        self._pad_state = (bool(self.board.active), bool(self.board.active_for("send")))
-        self.buffer.setEnabled(not active and not busy)
-        self.optimize.setEnabled(
-            not active and not busy and bool(self.runtime) and self.key in getattr(self, "paths", {})
+        self.send.setEnabled(
+            (ready and len(self.cable) == 2 and not draft) or (active and self.sending)
         )
-        for widget in (self.manage, self.reset, self.extra):
+        self.mute.setEnabled(active)
+        self.stop.setEnabled(active or testing or bool(self.board.active))
+        self._pad_state = (bool(self.board.active), bool(self.board.active_for("send")))
+        self.buffer.setEnabled(not active and not busy and not testing and not draft)
+        self.optimize.setEnabled(
+            self.buffer.isEnabled()
+            and bool(self.runtime)
+            and self.key in getattr(self, "paths", {})
+        )
+        for widget in (self.manage, self.reset, self.extra, self.snap):
             widget.setEnabled(bool(self.runtime) and not busy)
         for widget in (self.add, self.inbox, self.download):
             widget.setEnabled(not busy)
         self.cancel_btn.setVisible(busy)
         for item in (self.mic, self.monitor, self.refresh, self.driver):
-            item.setEnabled(not active)
+            item.setEnabled(not active and not testing)
         self.preview.setChecked(active and not self.sending)
         self.send.setChecked(active and self.sending)
         self.preview.setText("Stop preview" if self.preview.isChecked() else "Preview")
@@ -1202,6 +1458,8 @@ class Main(QMainWindow):
         text, color = ("Ready" if self.runtime else "Idle", "#bdbfcf")
         if busy:
             text, color = "Preparing", "#c4afff"
+        if testing:
+            text, color = "Cable test", "#ffd28e"
         if active:
             text, color = ("Sending", "#6ce3cb") if self.sending else ("Private preview", "#d2bcff")
             if self.live.muted:
@@ -1211,32 +1469,51 @@ class Main(QMainWindow):
         self.state.setText(text)
         self.state.setStyleSheet(f"color:{color};")
         self.state.setToolTip("Press Esc in this window to stop everything.")
-        self.current.setVisible(self.pages.currentIndex() != 0)
+        current = self.active_name()
+        self.current.setText(
+            self.current.fontMetrics().elidedText(
+                "·   " + current, Qt.TextElideMode.ElideRight, 120
+            )
+        )
+        self.current.setToolTip(current)
+        self.current.setVisible(self.pages.currentIndex() != 0 or (active and self.sending))
         self.meter_strip.setVisible(active)
         self.mute.setVisible(active)
         self.hear.setVisible(active and self.sending)
-        self.stop.setVisible(bool(self.board.active) and not active and self.pages.currentIndex() != 1)
-        self.clip_stop.setVisible(bool(self.board.active) and active and self.pages.currentIndex() != 1)
+        self.stop.setVisible(
+            testing or (bool(self.board.active) and not active and self.pages.currentIndex() != 1)
+        )
+        self.clip_stop.setVisible(
+            bool(self.board.active) and active and self.pages.currentIndex() != 1
+        )
         self.fine.setEnabled(bool(self.runtime))
         self.status.setVisible(not active or busy or bool(self.live.muted))
         if not active:
             if self.runtime and self.key in getattr(self, "paths", {}):
                 timings = self.runtime.timings
+                report = assess_buffer(self.block_ms, timings)
                 self.diagnostics.setText(
-                    f"AI warmup averaged {sum(timings) / len(timings):.0f} ms per {self.block_ms} ms block. This excludes device and network delay."
+                    f"Processing p95  {report.p95:.1f} ms / {self.block_ms} ms   ·   {len(timings)} blocks. "
+                    + report.recommendation
+                    + " Device and network delay excluded."
                 )
             else:
                 self.diagnostics.setText(
                     "Choose an AI voice to enable Auto-tune. Built-in effects use 10 ms blocks."
                 )
-        self.preview.setToolTip("Only play in physical headphones. Check Settings if unavailable.")
+        self.preview.setToolTip(
+            "Stop sending and audition privately in headphones. Send again when ready."
+            if active and self.sending
+            else "Only play in physical headphones. Check Settings if unavailable."
+        )
         self.send.setToolTip(
             "Send the mix through CABLE Input. Discord should listen to CABLE Output."
             if len(self.cable) == 2
             else "Finish VB-CABLE setup in Settings."
         )
         if self.tray:
-            self.tray.setToolTip(f"VoiceChanger  ·  {text}  ·  {self.current.text()}")
+            self.tray.setToolTip(f"VoiceChanger  ·  {text}  ·  {current}")
+        self.refresh_overlay()
 
     def launch(self, kind, fn, message):
         self.cancel.clear()
@@ -1245,58 +1522,163 @@ class Main(QMainWindow):
         self.pending = self.pool.submit(fn)
         self.sync()
 
-    def choose(self, key):
+    def active_name(self):
+        key = self.key
+        params = self.effect_params()
+        pitch = self.controls["pitch"][0].value()
+        if self.before and self.live and self.sending:
+            key = self.before.key
+            params = self.before.settings.get("params")
+            pitch = self.before.settings.get("pitch", 0)
+        name = getattr(self, "names", {}).get(key, "")
+        if key != "natural" and passes_natural(key, pitch, params):
+            return "Natural · " + name
+        return name
+
+    def refresh_overlay(self):
+        pads = sorted(self.board.active)
+        if self.closing or not self.overlay_enabled.isChecked() or not (self.live or pads):
+            if self.overlay:
+                self.overlay.hide()
+            return
+        if self.overlay is None:
+            self.overlay = GameOverlay()
+        muted = bool(self.live and self.live.muted)
+        route = (
+            "Sending"
+            if self.live and self.sending
+            else "Private preview"
+            if self.live
+            else "Headphones"
+        )
+        if muted:
+            route += "   ·   Mic muted"
+        elif self.live:
+            route += "   ·   Mic on"
+        sent = self.board.active_for("send")
+        # A private pad preview may be playing while the mic is live.
+        clips = "\n".join(
+            ("Live" if i in sent else "Private") + f"   ·   {self.board.pads[i].name}"
+            for i in pads
+        )
+        self.overlay.display(
+            self.screen(), self.corner.currentText(), route, self.active_name(), clips, muted
+        )
+
+    def stage_tuning(self):
+        # Both the settings and the runtime must stay unchanged on the send
+        # branch. Effect parameters are mutable, so edit an isolated copy.
+        if not self.live or not self.sending or self.before:
+            return
+        self.before = Selection(self.key, self.runtime, self.pref[self.key])
+        if self.key in EFFECTS:
+            self.runtime = EffectRuntime(self.key, self.runtime.params)
+        self.describe()
+        self.sync()
+
+    def apply_draft(self):
+        if not self.before or self.pending:
+            return
+        old = self.before
+        self.before = None
+        if self.live and self.sending:
+            self.live.switch(self.runtime, settings=self.stream_settings())
+        self.commit_voice(old.runtime)
+        self.refresh_selection()
+
+    def cancel_draft(self):
+        if not self.before:
+            return
+        old = self.before
+        discard = self.runtime
+        self.key, self.runtime, self.before = old.key, old.runtime, None
+        self.set_values(old.settings, switching=True)
+        if self.live and not self.sending:
+            self.live.switch(self.runtime, settings=self.stream_settings())
+        self.release(discard)
+        self.refresh_selection()
+
+    def release(self, runtime):
+        if runtime is None or runtime is self.runtime or runtime is self.cached:
+            return
+        if self.before and runtime is self.before.runtime:
+            return
+        if isinstance(runtime, EffectRuntime):
+            runtime.close()
+        else:
+            self.pool.submit(runtime.close)
+
+    def choose(self, key, *, settings=None, shortcut=False):
         if self.pending or self.calibrating or key not in self.names:
             return
+        if shortcut and self.before:
+            self.cancel_draft()
         duration = self.buffer.currentData()
-        if key == self.key and self.runtime and duration == self.block_ms:
+        if settings is None and key == self.key and self.runtime and duration == self.block_ms:
             return
         self.save()
+        data = self.pref.get(key, {}) if settings is None else settings
+        stage = not shortcut and bool(self.before or self.live)
         if key in EFFECTS:
-            rt = EffectRuntime(key, self.pref.get(key, {}).get("params"))
-            self.activate(key, rt)
-            self.status.setText(self.ready_message() if not self.live else "Effect changed.")
-        else:
-            path = self.paths[key]
+            self.activate(key, EffectRuntime(key, data.get("params")), data, stage)
+            return
+        path = self.paths[key]
+        for worker in (self.cached, self.runtime if self.key in self.paths else None):
             if (
-                self.cached
-                and self.cached.folder == path
-                and self.cached.ms == duration
-                and self.cached.proc.is_alive()
+                worker
+                and worker.folder == path
+                and worker.ms == duration
+                and worker.proc.is_alive()
             ):
-                self.activate(key, self.cached)
-                self.status.setText(self.ready_message())
+                self.activate(key, worker, data, stage)
                 return
-            if not self.runtime:
-                self.banner.name.setText(self.names[key][:22])
-                self.banner.info.setText("Warming up on this PC…")
-            self.launch(
-                "load",
-                lambda: Runtime(path, self.cancel.is_set, ms=duration),
-                f"Preparing {self.names[key]}…",
-            )
+        if not self.runtime:
+            self.banner.name.setText(self.names[key][:22])
+            self.banner.info.setText("Warming up on this PC…")
+        self.pending_settings = (data, stage)
+        self.launch(
+            "load",
+            lambda: Runtime(
+                path, self.cancel.is_set, ms=duration, strength=data.get("strength", 0) / 100
+            ),
+            f"Preparing {self.names[key]}…",
+        )
 
-    def activate(self, key, runtime):
+    def activate(self, key, runtime, settings=None, stage=False):
         old = self.runtime
+        if stage and not self.before:
+            self.before = Selection(self.key, old, self.tuning())
         self.runtime, self.key = runtime, key
-        if self.live:
-            self.live.switch(runtime)
+        self.set_values(self.pref.get(key, {}) if settings is None else settings, switching=True)
+        if self.live and not (self.before and self.sending):
+            self.live.switch(runtime, settings=self.stream_settings())
+        if not self.before:
+            self.commit_voice(old)
+        else:
+            self.release(old)
+        self.refresh_selection()
+
+    def commit_voice(self, old):
+        key = self.key
         if key in self.paths:
-            cached, self.cached = self.cached, runtime
+            previous = self.cached
+            self.cached = self.runtime
             self.block_ms = self.buffer.currentData()
-            if cached and cached is not runtime:
-                self.pool.submit(cached.close)
-        if old and isinstance(old, EffectRuntime):
-            old.close()
-        self.set_values(self.pref.get(key, {}))
+            if previous is not old:
+                self.release(previous)
+        self.release(old)
         self.pref["recent"] = [key] + [k for k in self.pref.get("recent", []) if k != key][:11]
+        self.save()
+
+    def refresh_selection(self):
         self.describe()
         if self.filter.currentIndex() == 2:
             self.draw_tiles()
         for item, tile in self.tiles.items():
-            tile.selected = item == key
+            tile.selected = item == self.key
             tile.update()
-        self.save()
+        if not self.live:
+            self.status.setText(self.ready_message())
         self.sync()
 
     def pick(self):
@@ -1311,7 +1693,9 @@ class Main(QMainWindow):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
-        self.review([Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()])
+        self.review(
+            [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
+        )
 
     def review(self, files):
         if self.pending or self.calibrating:
@@ -1321,7 +1705,9 @@ class Main(QMainWindow):
         models = [p for p in files if p.suffix.lower() in (".zip", ".pth")]
         indexes = [p for p in files if p.suffix.lower() == ".index"]
         if len(models) != 1 or len(indexes) > 1 or (indexes and models[0].suffix.lower() == ".zip"):
-            return self.status.setText("Choose one ZIP, or one .pth with an optional matching .index.")
+            return self.status.setText(
+                "Choose one ZIP, or one .pth with an optional matching .index."
+            )
         file = models[0]
         box = QDialog(self)
         box.setWindowTitle("Import local voice")
@@ -1378,13 +1764,12 @@ class Main(QMainWindow):
             if self.job == "tune":
                 self.buffer.setCurrentIndex(BLOCKS.index(result.ms))
                 self.activate(result.folder.name, result)
-                slowest = max(result.timings)
-                hint = "Try less index blend." if slowest > result.ms * 0.85 else "Check it in preview."
+                report = assess_buffer(result.ms, result.timings)
                 self.status.setText(
-                    f"Selected {result.ms} ms. Slowest test block took {slowest:.0f} ms. {hint}"
+                    f"Selected {result.ms} ms. Processing p95 {report.p95:.1f} ms. {report.recommendation}"
                 )
             elif self.job == "load":
-                self.activate(result.folder.name, result)
+                self.activate(result.folder.name, result, *self.pending_settings)
                 avg = round(sum(result.timings) / len(result.timings))
                 data = metadata(result.folder)
                 hint = (
@@ -1427,14 +1812,39 @@ class Main(QMainWindow):
             self.live.hear_self = checked
         self.save()
 
+    def test_cable(self):
+        if self.probe:
+            self.end_test("Cable test stopped.")
+            return
+        if self.live or self.pending or self.calibrating or self.routed_to_cable:
+            return
+        self.stop_clips()
+        self.probe_status.show()
+        try:
+            self.probe = CableCheck()
+            self.probe.start(self.cable)
+            self.probe_status.setText("Checking the return signal at CABLE Output…")
+            self.sync()
+        except Exception as exc:
+            self.end_test(str(exc)[:185])
+
+    def end_test(self, message):
+        if self.probe:
+            self.probe.stop()
+            self.probe = None
+        self.probe_status.setText(message)
+        self.sync()
+
     def trigger(self, i, preview=False):
-        if self.calibrating or self.closing or not self.board.pads[i].loaded:
+        if self.calibrating or self.closing or self.probe or not self.board.pads[i].loaded:
             return
         send = bool(self.live and self.sending)
         local = preview or self.board.monitor
         try:
             if local and self.monitor.currentData() is None:
-                raise ValueError("Select a headset in Settings or turn off Headphones on the board.")
+                raise ValueError(
+                    "Select a headset in Settings or turn off Headphones on the board."
+                )
             if local and not self.live and self.idle is None:
                 import sounddevice as sd
 
@@ -1472,6 +1882,8 @@ class Main(QMainWindow):
                 pass
 
     def stop_clips(self):
+        if self.probe:
+            self.end_test("Cable test stopped.")
         self.board.stop_all()
         self.close_idle()
         if hasattr(self, "cable"):
@@ -1479,8 +1891,10 @@ class Main(QMainWindow):
 
     def arm(self, send):
         same = self.live is not None and self.sending == send
+        if self.probe or (send and self.before and not same):
+            return
         stay_muted = self.live is not None and self.live.muted
-        self.disarm()
+        self.disarm(keep_draft=not send and not same)
         if same or self.pending or not self.runtime:
             return
         self.save()
@@ -1514,14 +1928,21 @@ class Main(QMainWindow):
             self.status.setText("Clips can still play." if checked else "Resuming…")
             self.sync()
 
-    def disarm(self):
+    def disarm(self, *, keep_draft=False):
         self.stop_clips()
+        if self.pending and self.job == "load" and self.live:
+            self.cancel.set()
         if self.calibrating and getattr(self, "comparison", None):
             self.comparison.reject()
         if self.live:
             self.live.stop()
             self.live = None
             self.status.setText(self.ready_message())
+        self.sending = False
+        self.banner.levels.clear()
+        self.banner.update()
+        if not keep_draft and self.before:
+            self.cancel_draft()
         self.mute.setChecked(False)
         self.mute.setText("Mute mic")
         self.sync()
@@ -1532,6 +1953,11 @@ class Main(QMainWindow):
         self.board_page.tick()
         if self.calibrating:
             return
+        if self.probe:
+            message = self.probe.poll()
+            if message:
+                self.end_test(message)
+        self.refresh_overlay()
         if self.idle and (not self.board.active or not self.idle.active):
             self.board.stop_route("local")
             self.close_idle()
@@ -1549,8 +1975,11 @@ class Main(QMainWindow):
             self.disarm()
             self.status.setText(msg[:220])
             self.rescan_timer.start(1250)
+        if self.before and self.key in self.paths and not self.runtime.proc.is_alive():
+            self.cancel_draft()
+            self.status.setText("Could not prepare this voice. Try again.")
         if self.cached and not self.cached.proc.is_alive():
-            if self.runtime is self.cached:
+            if self.runtime is self.cached or (self.before and self.before.runtime is self.cached):
                 self.disarm()
                 self.runtime = None
                 self.sync()
@@ -1561,18 +1990,22 @@ class Main(QMainWindow):
         vals = (live.input_level, live.output_level) if live else (0, 0)
         for bar, val in zip(self.meters, vals):
             bar.setValue(max(0, min(100, round((20 * math.log10(max(val, 1e-5)) + 60) / 0.6))))
-        if live and not live.muted and live.times and not self.pending:
-            ms = sum(live.times) / len(live.times)
-            duration = self.block_ms if self.key in self.paths else 10
+        self.diagnostics_tick = (self.diagnostics_tick + 1) % 10
+        if live and not self.diagnostics_tick and not self.pending:
+            report = live.performance()
             info = "Sending to CABLE Input" if self.sending else "Headphones only"
             message = (
-                f"{info}    ·    {ms:.1f} ms per {duration} ms block    ·    {live.misses} dropouts"
+                f"{info}   ·   Processing p95 {report.p95:.1f} ms   ·   Jitter {report.jitter:.1f} ms"
+                f"   ·   {report.misses} dropouts in 10 s   ·   {live.output_underruns} total output underruns. "
+                + report.recommendation
             )
             self.diagnostics.setText(message)
             self.meter_strip.setToolTip(message)
-        if live or self.banner.level:
-            self.banner.level = min(1.0, vals[1] * 3)
-            self.banner.phase += 0.19
+        if live or self.banner.levels:
+            if live and not (self.before and self.sending):
+                self.banner.levels.append(vals[1])
+            else:
+                self.banner.levels.clear()
             self.banner.update()
         if self.status.toolTip() != self.status.text():
             self.status.setToolTip(self.status.text())
@@ -1590,6 +2023,16 @@ class Main(QMainWindow):
             }
         )
         result.update({"voice:" + k: "Voice    ·    " + name for k, name in self.names.items()})
+        result.update(
+            {
+                "snapshot:" + ident: "Snapshot    ·    "
+                + item["name"]
+                + "    ·    "
+                + self.names[item["key"]]
+                for ident, item in self.snapshots.items()
+                if item["key"] in self.names
+            }
+        )
         return result
 
     def show_shortcuts(self):
@@ -1604,7 +2047,9 @@ class Main(QMainWindow):
             )
             btn.setMinimumWidth(190)
             self.listkeys.addWidget(btn, i, 2)
-        self.board_page.refresh({i: self.keys.get(f"pad:{i}", "") for i in range(len(self.board.pads))})
+        self.board_page.refresh(
+            {i: self.keys.get(f"pad:{i}", "") for i in range(len(self.board.pads))}
+        )
 
     def bind(self, key):
         dlg = BindDialog(self, self.actions()[key], self.keys.get(key, ""))
@@ -1643,6 +2088,9 @@ class Main(QMainWindow):
             self.disarm()
         elif action == "silence":
             self.stop_clips()
+        elif action == "mute" and self.live and not self.live.muted:
+            # A modal window can never prevent silencing the microphone.
+            self.mute.click()
         elif self.calibrating or QApplication.activeModalWidget() is not None:
             return
         elif action == "mute":
@@ -1650,7 +2098,11 @@ class Main(QMainWindow):
         elif action.startswith("pad:"):
             self.trigger(int(action[4:]))
         elif action.startswith("voice:"):
-            self.choose(action[6:])
+            self.choose(action[6:], shortcut=True)
+        elif action.startswith("snapshot:"):
+            item = self.snapshots.get(action[9:])
+            if item:
+                self.choose(item["key"], settings=item["settings"], shortcut=True)
 
     def enable_desktop(self):
         self.hooks = WindowsHooks(self)
@@ -1708,6 +2160,8 @@ class Main(QMainWindow):
             self.hooks.shutdown()
         if self.tray:
             self.tray.hide()
+        if self.overlay:
+            self.overlay.close()
         self.disarm()
         self.cancel.set()
         self.save()

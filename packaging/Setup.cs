@@ -13,7 +13,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("VoiceChanger Setup")]
 [assembly: AssemblyProduct("VoiceChanger")]
-[assembly: AssemblyVersion("0.1.0.0")]
+[assembly: AssemblyVersion("0.2.0.0")]
 
 internal static class Setup
 {
@@ -125,7 +125,7 @@ internal static class Setup
                 if(input.Read(stub,0,stub.Length)!=stub.Length) throw new IOException("Incomplete setup program.");
                 output.Write(stub,0,stub.Length);
             }
-            File.WriteAllText(Path.Combine(dest, Marker),"VoiceChanger 0.1");
+            File.WriteAllText(Path.Combine(dest, Marker),"VoiceChanger 0.2");
         }
     }
 

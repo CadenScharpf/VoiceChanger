@@ -183,7 +183,9 @@ class Tile(QAbstractButton):
             if active:
                 p.drawRoundedRect(QRectF(12, h - 7, max(3, (w - 24) * self.progress), 3), 1.5, 1.5)
                 for j, height in enumerate((7, 13, 9, 5)):
-                    p.drawRoundedRect(QRectF(w - 29 + j * 4, h - 21 - height / 2, 2.5, height), 1, 1)
+                    p.drawRoundedRect(
+                        QRectF(w - 29 + j * 4, h - 21 - height / 2, 2.5, height), 1, 1
+                    )
             else:
                 from PySide6.QtCore import QPointF
 
@@ -363,10 +365,27 @@ class BoardPage(QWidget):
         )
         self.enqueue([Path(p) for p in paths], index)
 
+    def empty_pads(self):
+        return [
+            i for i, pad in enumerate(self.board.pads) if not pad.loaded and i not in self.pending
+        ]
+
+    def add_recording(self, index, name, samples):
+        if index not in self.empty_pads():
+            raise ValueError("Choose another empty pad.")
+        self.board.add_recording(index, name, samples)
+        self.tiles[index].refresh()
+        self.notify(f"Pad {index + 1:02d} saved. Use ••• to trim or preview your recording.")
+
+    def _removal_note(self, index):
+        if self.board.pads[index].filename:
+            return "Your original file will stay in place."
+        return "This deletes the recording saved from Mic check."
+
     def enqueue(self, files, index=None):
         if not files:
             return
-        empty = [i for i, p in enumerate(self.board.pads) if not p.loaded and i not in self.pending]
+        empty = self.empty_pads()
         if index is not None:
             if index in self.pending:
                 return self.notify("This pad is already importing.")
@@ -375,7 +394,7 @@ class BoardPage(QWidget):
                 and QMessageBox.question(
                     self,
                     "Replace clip",
-                    f"Replace the clip on pad {index + 1:02d}? Your original file will stay in place.",
+                    f"Replace the clip on pad {index + 1:02d}? {self._removal_note(index)}",
                 )
                 != QMessageBox.StandardButton.Yes
             ):
@@ -420,7 +439,7 @@ class BoardPage(QWidget):
             QMessageBox.question(
                 self,
                 "Remove clip",
-                f"Clear pad {index + 1:02d}? Your original file will stay in place.",
+                f"Clear pad {index + 1:02d}? {self._removal_note(index)}",
             )
             == QMessageBox.StandardButton.Yes
         ):
@@ -439,7 +458,8 @@ class BoardPage(QWidget):
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(15)
-        summary = _label(f"{pad.filename[:38]}    /    {pad.duration:.3f} s")
+        source = pad.filename[:38] or "Mic check recording"
+        summary = _label(f"{source}    /    {pad.duration:.3f} s")
         layout.addWidget(summary)
         form = QFormLayout()
         form.setSpacing(12)

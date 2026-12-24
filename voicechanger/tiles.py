@@ -1,9 +1,33 @@
 """Scalable, custom-painted library cards."""
 
-from PySide6.QtCore import Qt, QRectF, QSize, QPointF, Signal
-from PySide6.QtGui import QColor, QPainter, QPen, QPainterPath, QPixmap, QLinearGradient, QPolygonF
+from math import cos, pi, sin
+from pathlib import Path
+
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygonF,
+)
 from PySide6.QtWidgets import QPushButton, QSizePolicy
-from math import pi, sin, cos
+
+
+def artwork(key, custom):
+    if custom.is_file():
+        pix = QPixmap(str(custom))
+        if not pix.isNull():
+            return pix
+    if key in COLORS:
+        name = "soundboard" if key == "custom" else key
+        return QPixmap(
+            str(Path(__file__).resolve().parents[1] / "assets" / "art" / (name + ".webp"))
+        )
+    return QPixmap()
+
 
 COLORS = {
     "natural": "7cd8b4",
@@ -101,8 +125,14 @@ class VoiceTile(QPushButton):
 
     def __init__(self, key, name, binding, selected, star, art):
         super().__init__()
-        self.key, self.name, self.binding, self.selected, self.star = key, name, binding, selected, star
-        self.image = QPixmap(str(art)) if art.is_file() else QPixmap()
+        self.key, self.name, self.binding, self.selected, self.star = (
+            key,
+            name,
+            binding,
+            selected,
+            star,
+        )
+        self.image = artwork(key, art)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumSize(108, 100)
         self.setAccessibleName(name)
@@ -146,16 +176,19 @@ class VoiceTile(QPushButton):
         p.setPen(QPen(border, 2 if self.selected else 1))
         p.drawRoundedRect(rect, 12, 12)
         p.save()
-        p.translate(w / 2, h / 2 - (18 if self.binding else 12))
-        p.translate(-20, -20)
+        offset = 17 if self.binding else 10
+        size = min(h - (46 if self.binding else 34), w - 36, 80)
+        p.translate(w / 2, h / 2 - offset)
         if self.image.isNull():
+            p.translate(-20, -20)
             glyph(p, self.key, col)
         else:
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             crop = QPainterPath()
-            crop.addRoundedRect(QRectF(-3, -3, 46, 46), 11, 11)
+            box = QRectF(-size / 2, -size / 2, size, size)
+            crop.addRoundedRect(box, 12, 12)
             p.setClipPath(crop)
-            p.drawPixmap(-3, -3, 46, 46, self.image)
+            p.drawPixmap(box, self.image, QRectF(self.image.rect()))
         p.restore()
         points = []
         for i in range(10):
@@ -172,7 +205,7 @@ class VoiceTile(QPushButton):
         p.setPen(QColor("#f5f5fd"))
         p.drawText(
             5,
-            h // 2 + (7 if self.binding else 14),
+            h // 2 - offset + size // 2 + 1,
             w - 10,
             22,
             Qt.AlignmentFlag.AlignCenter,
@@ -184,7 +217,7 @@ class VoiceTile(QPushButton):
         p.setPen(QColor("#acb1c7"))
         p.drawText(
             4,
-            h // 2 + 28,
+            h // 2 - offset + size // 2 + 21,
             w - 8,
             15,
             Qt.AlignmentFlag.AlignCenter,

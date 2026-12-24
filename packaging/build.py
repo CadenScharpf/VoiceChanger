@@ -131,6 +131,12 @@ def refresh_base():
 
 def sources():
     yield ROOT / "app.py", "app.py"
+    for voice in ("robot", "natural", "radio", "helium", "deep", "high", "echo",
+                  "demonic", "megaphone", "soundboard"):
+        artwork = ROOT / "assets/art" / (voice + ".webp")
+        if not artwork.is_file() or artwork.is_symlink():
+            raise ValueError(f"Missing artwork for {voice}")
+        yield artwork, artwork.relative_to(ROOT).as_posix()
     for pad in ("Applause", "Buzzer", "Spring"):
         data = ROOT / "assets/pads" / (pad + ".wav")
         if not data.is_file() or data.is_symlink():

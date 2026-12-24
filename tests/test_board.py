@@ -106,6 +106,40 @@ class Mixer(unittest.TestCase):
             b.put(0, pad([0.01]))
         self.assertIs(before, b.pads[0])
 
+    def test_recording_is_an_independent_private_copy_and_never_starts_playing(self):
+        board = self.board
+        board.pads[0] = Pad()
+        samples = np.array([0.2, -0.3, 0.0], "f")
+        board.add_recording(3, "   Callout   ", samples)
+        samples.fill(0)
+        self.assertFalse(board.active)
+        self.assertFalse(board.pads[3].samples.flags.writeable)
+        np.testing.assert_allclose(board.pads[3].samples, [0.2, -0.3, 0.0])
+        restored = Board(self.folder)
+        self.assertEqual(restored.pads[3].name, "Callout")
+        self.assertEqual(restored.pads[3].filename, "")
+        np.testing.assert_array_equal(restored.pads[3].samples, board.pads[3].samples)
+        restored.remove(3)
+        self.assertFalse((board.folder / board.pads[3].asset).exists())
+
+    def test_recording_save_failure_discards_asset_and_never_replaces_an_occupied_pad(self):
+        b = self.board
+        samples = np.array([0.15], "f")
+        old = b.pads[0]
+        for i in (-1, 0, 12):
+            with self.assertRaisesRegex(ValueError, "empty"):
+                b.add_recording(i, "Clip", samples)
+        for invalid in (np.array([]), np.array([[0]]), np.array([np.nan]), np.array([1.2])):
+            with self.assertRaises(ValueError):
+                b.add_recording(3, "Clip", invalid)
+        with self.assertRaises(ValueError):
+            b.add_recording(3, "    ", samples)
+        with patch.object(b, "save", side_effect=OSError("full")), self.assertRaises(OSError):
+            b.add_recording(3, "Clip", samples)
+        self.assertIs(b.pads[0], old)
+        self.assertFalse(b.pads[3].loaded)
+        self.assertEqual(list(b.folder.glob("*.pcm")), [])
+
     def test_read_saved_settings_and_recover_from_missing_clip(self):
         b = self.board
         b.pads[0] = pad(asset="a" * 32 + ".pcm")

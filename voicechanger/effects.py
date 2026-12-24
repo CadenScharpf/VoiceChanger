@@ -21,6 +21,7 @@ EFFECTS = {
 }
 
 _PITCH = {"deep": -5, "demonic": -8, "high": 5, "helium": 9}
+_DEFAULT_CHAIN = ("radio", "echo")
 _SAMPLE_TIMES = np.arange(HOP, dtype=np.float32) / RATE
 _BANDS = {
     "radio": butter(2, (350, 3200), "bandpass", fs=RATE),
@@ -34,6 +35,37 @@ def _bound(value, low, high):
     if not np.isfinite(value):
         raise ValueError("Effect values must be finite")
     return min(high, max(low, value))
+
+
+def _chain(key, params):
+    if key != "custom":
+        return (key,)
+    return tuple((params or {}).get("chain", _DEFAULT_CHAIN))
+
+
+def pitch_range(key, params=None):
+    """Return (minimum adjustment, maximum adjustment, preset semitones).
+
+    A chain has one pitch shifter. Collapse its stage offsets to a playable
+    base shift first, so every step offered by the slider changes the sound.
+    Non-effect keys are AI voices, which have no preset offset.
+    """
+    base = sum(_PITCH.get(stage, 0) for stage in _chain(key, params))
+    base = max(-12, min(12, base))
+    return max(-12, -12 - base), min(12, 12 - base), base
+
+
+def passes_natural(key, pitch=0, params=None):
+    """True if the effect path passes the original voice before common EQ/level."""
+    if key not in EFFECTS:
+        return False
+    if (params or {}).get("mix", 1) <= 0:
+        return True
+    # Natural and High are the only stages with no processing after pitch.
+    low, high, base = pitch_range(key, params)
+    return base + _bound(pitch, low, high) == 0 and all(
+        stage in ("natural", "high") for stage in _chain(key, params)
+    )
 
 
 class Tone:
@@ -170,11 +202,9 @@ class EffectRuntime:
 
     def set_params(self, params):
         merged = {**self.params, **params}
-        chain = (self.key,)
-        if self.key == "custom":
-            chain = tuple(merged.get("chain", ("radio", "echo")))
-            if not 1 <= len(chain) <= 16 or any(k == "custom" or k not in EFFECTS for k in chain):
-                raise ValueError("Choose one to sixteen built-in effects")
+        chain = _chain(self.key, merged)
+        if not 1 <= len(chain) <= 16 or any(k == "custom" or k not in EFFECTS for k in chain):
+            raise ValueError("Choose one to sixteen built-in effects")
         self.params = {
             "chain": chain,
             "mix": _bound(merged.get("mix", 1.0), 0, 1),
@@ -195,9 +225,9 @@ class EffectRuntime:
         if self._state != state:
             self._pitch = _Pitch()
             self._stages = [_Stage(key) for key in params["chain"]]
-            self._offset = sum(_PITCH.get(key, 0) for key in params["chain"])
+            self._low, self._high, self._offset = pitch_range(self.key, params)
             self._state = state
-        wet = self._pitch.process(dry, pitch + self._offset)
+        wet = self._pitch.process(dry, _bound(pitch, self._low, self._high) + self._offset)
         for stage in self._stages:
             wet = stage.process(wet, params)
         return dry * (1 - params["mix"]) + wet * params["mix"]

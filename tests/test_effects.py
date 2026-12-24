@@ -9,7 +9,7 @@ import numpy as np
 
 from tests.test_audio import audio, capture, drain, render
 from voicechanger.board import Board, Pad
-from voicechanger.effects import EFFECTS, HOP, EffectRuntime
+from voicechanger.effects import EFFECTS, HOP, EffectRuntime, passes_natural, pitch_range
 
 
 def frames(runtime, x, *, ticket=1, pitch=0):
@@ -17,6 +17,32 @@ def frames(runtime, x, *, ticket=1, pitch=0):
 
 
 class Effects(unittest.TestCase):
+    def test_pitch_controls_have_no_dead_zone_even_for_stacked_presets(self):
+        self.assertEqual(pitch_range("high"), (-12, 7, 5))
+        self.assertEqual(pitch_range("demonic"), (-4, 12, -8))
+        self.assertEqual(pitch_range("local-ai"), (-12, 12, 0))
+        self.assertEqual(pitch_range("custom", {"chain": ["deep", "helium"]}), (-12, 8, 4))
+        for key, expected in (("high", (-12, 0, 12)), ("deep", (0, 12, -12))):
+            params = {"chain": [key] * 4}
+            lo, hi, base = pitch_range("custom", params)
+            self.assertEqual((lo, hi, base), expected)
+            self.assertTrue(-12 <= base + lo < base + hi <= 12)
+        x = np.random.default_rng(7).standard_normal(6 * HOP, dtype="f")
+        # Four High stages have a capped +12 base. A -12 adjustment cancels it.
+        stacked = EffectRuntime("custom", {"chain": ["high"] * 4})
+        np.testing.assert_array_equal(frames(stacked, x, pitch=-12), x)
+
+    def test_dry_voice_indicator_follows_the_actual_signal_path(self):
+        self.assertTrue(passes_natural("natural"))
+        self.assertTrue(passes_natural("high", -5))
+        self.assertTrue(passes_natural("radio", 5, {"mix": 0}))
+        self.assertTrue(passes_natural("custom", -5, {"chain": ["natural", "high"]}))
+        self.assertFalse(passes_natural("custom", -5, {"chain": ["robot", "high"]}))
+        self.assertFalse(passes_natural("deep", 5))  # Tone stage still active.
+        self.assertFalse(passes_natural("high", -4))
+        self.assertFalse(passes_natural("natural", 1))
+        self.assertFalse(passes_natural("imported-model", 0, {"mix": 0}))
+
     def test_all_effects_preserve_duration_and_natural_is_transparent(self):
         x = np.random.default_rng(77).standard_normal(HOP * 40, dtype="f") * 0.1
         for key in EFFECTS:

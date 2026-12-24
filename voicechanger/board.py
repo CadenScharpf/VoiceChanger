@@ -227,10 +227,23 @@ class Board:
     def prepare(self, source):
         """Decode and stage a private float32 copy. Commit with put on the UI thread."""
         source = Path(source)
-        samples = decode(source)
+        return self._stage(decode(source), source.stem, source.name)
+
+    def add_recording(self, index, name, samples):
+        """Store an owned copy of a processed mic check without overwriting a pad."""
+        if not 0 <= index < len(self.pads) or self.pads[index].loaded:
+            raise ValueError("Choose an empty pad.")
+        if samples.ndim != 1 or not 0 < len(samples) <= RATE * MAX_SECONDS:
+            raise ValueError("Invalid recording length.")
+        clip = np.array(samples, dtype="f", copy=True)
+        if not np.isfinite(clip).all() or np.max(np.abs(clip)) > 1:
+            raise ValueError("Invalid recording samples.")
+        self.put(index, self._stage(clip, name.strip(), ""))
+
+    def _stage(self, samples, name, filename):
         pad = Pad(
-            source.stem[:64],
-            source.name,
+            name[:64],
+            filename,
             uuid.uuid4().hex + ".pcm",
             end=len(samples) / RATE,
             samples=samples,

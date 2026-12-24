@@ -1,4 +1,4 @@
-# VoiceChanger for Windows
+# VoiceChanger for Windows · v0.2
 
 ## Install and update
 
@@ -8,7 +8,11 @@ The installer reuses a working VB-CABLE installation. If the endpoints are missi
 
 Open **VoiceChanger** from Start. Try a built-in effect, import your own compatible RVC v2 voice, or use **Add voice → Download English demo** to review the optional English demo. Test with headphones before enabling transmission. In Discord's **Voice & Video** settings, select **CABLE Output** as the microphone and physical headphones for playback. The app sends to **CABLE Input**. Leave normal desktop playback on a physical device.
 
-**Mic check** lets you compare an original recording and the processed version privately. Use **Preview** for live monitoring. Click **Send to Discord** only when ready. Changing voices while sending takes effect on the live call. **Mute mic** leaves the soundboard active. Press **Ctrl+Alt+Backspace** to shut down both routes. If a shortcut is unavailable, open **Shortcuts** to reassign it.
+**Discord setup** opens the device guide. Leave calls before using **Test cable with Spring**. It sends a short clip through the cable with the mic off and checks for a matching return. Any app listening to the cable can hear it.
+
+**Mic check** lets you compare several voices on the same take. Closing discards the recording. **Add to soundboard** saves the three processed seconds after calibration. Use **Snapshots** to save named tunings and **Shortcuts** to assign keys. The optional game overlay is in **Settings → Desktop**.
+
+Click **Send to Discord** only when ready. Card clicks and tuning changes during transmission wait for **Apply live**. **Cancel** keeps the previous voice. **Preview** stops sending so you can hear the draft privately. Click Send again to resume. Voice and snapshot shortcuts switch immediately. **Mute mic** leaves the soundboard active. Press **Ctrl+Alt+Backspace** to shut down both routes.
 
 The soundboard includes three original sound effects. Add WAV, MP3 or OGG files you have permission to play. Use the menu on each pad for private playback, trim, loop, gain and shortcuts. Only the **Discord** side can broadcast, and only while **Send to Discord** is on.
 

@@ -14,7 +14,7 @@ import torch
 from safetensors.torch import load_file
 
 from infer.module.models import SynthesizerTrnMs768NSFsid
-from .quality import fix_octaves
+from .quality import DecoderTail, fix_octaves
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 ARCHES = {
@@ -170,7 +170,7 @@ class Engine:
         self.previous = np.zeros(960, dtype="f")
         # No speech tail exists on startup or after a route / mute change.
         # Keep digital silence until the first active microphone block.
-        self.quiet = 3
+        self.activity = DecoderTail()
 
     @torch.inference_mode()
     def estimate_pitch(self):
@@ -191,8 +191,7 @@ class Engine:
     def convert(self, block, semitones=0, strength=0, force=False):
         if len(block) != self.n:
             raise ValueError("Incorrect block length")
-        self.quiet = self.quiet + 1 if np.max(np.abs(block)) < 0.001 else 0
-        if self.quiet > 2 and not force:
+        if not self.activity.active(block) and not force:
             self.x.fill(0)
             self.tail.fill(0)
             self.track.zero_()

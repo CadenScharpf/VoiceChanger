@@ -1,4 +1,4 @@
-"""Private, memory-only A/B check for a disarmed voice runtime."""
+"""Private A/B check. Only an explicit pad save persists a processed clip."""
 
 import threading
 import time
@@ -8,17 +8,23 @@ import numpy as np
 import sounddevice as sd
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
+    QSlider,
     QVBoxLayout,
+    QWidget,
 )
 
 from .audio import RATE, TICK, TICKETS, _Gate, _ticks, devices, stream_options
-from .effects import Tone
+from .effects import Tone, passes_natural, pitch_range
+from .icons import DeviceBox, symbol
 from .quality import limit_mix
 
 LENGTH = 4 * RATE
@@ -74,7 +80,7 @@ def _levels(dry, wet):
     return {
         "gate_db": gate,
         "gain": gain,
-    }, f"Suggested gate  {gate} dB     •     Output gain  {gain}%"
+    }, f"Suggested levels     •     Gate  {gate} dB     •     Volume  {gain}%"
 
 
 def _convert(dry, runtime, options, cancelled):
@@ -119,13 +125,67 @@ def _label(text, style="sub"):
     return label
 
 
+def _match_gain(source, other):
+    """Match speech RMS for headphone playback by attenuating only the louder take."""
+    level, target = (np.sqrt(np.mean(np.square(x[RATE:]))) for x in (source, other))
+    if min(level, target) < 1e-5:
+        return 1.0
+    return min(1.0, float(target / level))
+
+
+class _Renderer:
+    """One borrowed main voice and at most one owned alternate, used serially."""
+
+    def __init__(self, key, runtime, load_voice):
+        self.key, self.runtime, self.load_voice = key, runtime, load_voice
+        self.alternate = None
+        self.alternate_key = None
+
+    def render(self, key, dry, options, cancelled):
+        if key == self.key:
+            return _convert(dry, self.runtime, options, cancelled)
+        if key != self.alternate_key or self.alternate is None:
+            self.close()
+            self.alternate = self.load_voice(key, cancelled.is_set)
+            self.alternate_key = key
+        try:
+            return _convert(dry, self.alternate, options, cancelled)
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        if self.alternate is not None:
+            self.alternate.close()
+            self.alternate = None
+
+
 class Checkup(QDialog):
     """Caller must stop live processing and keep the shared runtime idle during exec()."""
 
-    def __init__(self, parent, mic, headphones, runtime, options):
+    def __init__(
+        self,
+        parent,
+        mic,
+        headphones,
+        runtime,
+        options,
+        *,
+        key=None,
+        voices=None,
+        preferences=None,
+        load_voice=None,
+        board_page=None,
+    ):
         super().__init__(parent)
         self.mic, self.headphones = mic, headphones
-        self.runtime, self.options = runtime, dict(options)
+        self.runtime = runtime
+        self.renderer = _Renderer(key, runtime, load_voice)
+        self.board_page = board_page
+        self.selected_key = key
+        self.defaults = dict(preferences or {})
+        self.defaults[key] = {**self.defaults.get(key, {}), **options}
+        self.edits = {}
         self.recommendation = {}
         self._suggested = {}
         self.dry = self.wet = None
@@ -134,57 +194,131 @@ class Checkup(QDialog):
         self.executor = ThreadPoolExecutor(1)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
+        self.debounce = QTimer(self)
+        self.debounce.setSingleShot(True)
+        self.debounce.timeout.connect(self._process)
         self.phase = ""
         self.setWindowTitle("Microphone check")
         self.setModal(True)
-        self.setFixedWidth(492)
+        self.setFixedWidth(556)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 22, 24, 22)
-        layout.setSpacing(13)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(10)
         layout.addWidget(_label("Private mic check", "head"))
         layout.addWidget(
-            _label("Stay quiet for the first second. Then speak normally for three seconds.")
+            _label(
+                "Stay quiet for one second, then speak for three. Try different voices on the same take."
+            )
         )
         card = QFrame()
         card.setObjectName("card")
         body = QVBoxLayout(card)
         body.setContentsMargins(16, 14, 16, 14)
-        body.setSpacing(12)
+        body.setSpacing(10)
+        header = QHBoxLayout()
         self.status = _label("Ready to record", "number")
-        body.addWidget(self.status)
+        header.addWidget(self.status, 1)
+        self.record = self._button("Record 4 seconds", self._begin_record, "primary")
+        header.addWidget(self.record)
+        body.addLayout(header)
         self.progress = QProgressBar()
         self.progress.setTextVisible(False)
         self.progress.setRange(0, LENGTH)
         body.addWidget(self.progress)
-        self.record = self._button("Record 4 seconds", self._begin_record, "primary")
-        body.addWidget(self.record)
+        selector = QHBoxLayout()
+        self.voice = DeviceBox()
+        self.voice.setAccessibleName("Voice to compare")
+        self.voice.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        for ident, name in (voices or {key: "My preset"}).items():
+            self.voice.addItem(name, ident)
+            if ident == key:
+                self.voice.setCurrentIndex(self.voice.count() - 1)
+        self.match = QCheckBox("Match playback levels")
+        self.match.setToolTip(
+            "Quiet the louder recording for comparison. Saved clips keep their own volume."
+        )
+        selector.addWidget(self.voice, 1)
+        selector.addWidget(self.match)
+        body.addLayout(selector)
+        self.dials = {}
+        tuning = QHBoxLayout()
+        tuning.setSpacing(16)
+        for ident, name, low, high, default in (
+            ("pitch", "Pitch", -12, 12, 0),
+            ("brightness", "Brightness", -100, 100, 0),
+            ("gain", "Volume", 0, 200, 100),
+        ):
+            column = QVBoxLayout()
+            column.setSpacing(2)
+            title = QHBoxLayout()
+            title.addWidget(_label(name))
+            title.addStretch()
+            value = _label("", "number")
+            value.setWordWrap(False)
+            title.addWidget(value)
+            column.addLayout(title)
+            dial = QSlider(Qt.Orientation.Horizontal)
+            dial.setRange(low, high)
+            dial.setAccessibleName(name)
+            self.dials[ident] = (dial, value, default)
+            dial.valueChanged.connect(self._tune)
+            dial.sliderReleased.connect(self._tune)
+            column.addWidget(dial)
+            tuning.addLayout(column, 1)
+        body.addLayout(tuning)
         row = QHBoxLayout()
         self.original = self._button("Play original", lambda: self._replay(False))
-        self.changed = self._button("Play my preset", lambda: self._replay(True))
+        self.changed = self._button("Play changed", lambda: self._replay(True))
+        for playback in (self.original, self.changed):
+            playback.setIcon(symbol("headphones"))
         row.addWidget(self.original)
         row.addWidget(self.changed)
         body.addLayout(row)
         self.note = _label("")
         body.addWidget(self.note)
         layout.addWidget(card)
+        if self.board_page is not None:
+            self.clips = QWidget()
+            clips = QHBoxLayout(self.clips)
+            clips.setContentsMargins(0, 0, 0, 0)
+            self.clip_name = QLineEdit()
+            self.clip_name.setAccessibleName("Clip name")
+            self.clip_name.setMaxLength(64)
+            clips.addWidget(self.clip_name, 1)
+            self.pad = DeviceBox()
+            self.pad.setAccessibleName("Empty soundboard pad")
+            clips.addWidget(self.pad)
+            self.add_clip = self._button("Add to soundboard", self._save_clip, "add")
+            self.add_clip.setToolTip(
+                "Save the last three seconds of the selected voice on this PC."
+            )
+            clips.addWidget(self.add_clip)
+            self._pads()
+            layout.addWidget(self.clips)
         self.route = _label("")
         layout.addWidget(self.route)
-        layout.addWidget(_label("Headphones only. Closing this window discards the recording."))
+        privacy = "Headphones only. Closing clears the take."
+        if self.board_page is not None:
+            privacy += " If you add a pad, it keeps the last three seconds with this voice."
+        layout.addWidget(_label(privacy))
         footer = QHBoxLayout()
         footer.addWidget(self._button("Close", self.reject))
         footer.addStretch()
-        self.apply = self._button("Apply suggested levels", self.accept, "primary")
+        self.use = self._button("Apply voice", self.accept, "primary")
+        self.apply = self._button("Apply voice + levels", self._accept_levels)
         footer.addWidget(self.apply)
+        footer.addWidget(self.use)
         layout.addLayout(footer)
         try:
             self.pair = _physical_pair(mic, headphones)
             self.route.setToolTip(f"From  {self.pair[0]}\nTo  {self.pair[1]}")
             self.route.setText(
-                f"Mic    {self.pair[0].split(' (')[0]}\nOutput    {self.pair[1].split(' (')[0]}"
+                f"{self.pair[0].split(' (')[0]}    →    {self.pair[1].split(' (')[0]}"
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - device enumeration can fail inside a driver
             self.status.setText(str(exc))
-        self._controls()
+        self.voice.currentIndexChanged.connect(self._select)
+        self._select()
 
     @staticmethod
     def _button(text, callback, kind=""):
@@ -196,18 +330,92 @@ class Checkup(QDialog):
         return button
 
     def _controls(self):
+        idle = not self.phase
+        ready = idle and self.wet is not None
         self.record.setEnabled(self.pair is not None and self.runtime is not None)
         self.record.setText(
-            "Stop" if self.phase else "Record again" if self.wet is not None else "Record 4 seconds"
+            "Stop" if self.phase else "Record again" if self.dry is not None else "Record 4 seconds"
         )
-        self.original.setVisible(self.wet is not None)
-        self.changed.setVisible(self.wet is not None)
-        self.progress.setVisible(bool(self.phase))
-        self.note.setVisible(bool(self.note.text()) and (bool(self.phase) or self.wet is not None))
+        self.voice.setEnabled(idle and self.voice.count() > 1)
+        for dial, _, _ in self.dials.values():
+            dial.setEnabled(idle)
+        self.match.setEnabled(ready)
+        captured = self.dry is not None and self.phase != "record"
+        self.original.setVisible(captured)
+        self.changed.setVisible(captured)
+        self.progress.setVisible(self.phase in ("record", "original", "changed"))
+        self.note.setVisible(bool(self.note.text()) and self.dry is not None)
         self.apply.setVisible(bool(self._suggested))
-        self.original.setEnabled(not self.phase and self.dry is not None)
-        self.changed.setEnabled(not self.phase and self.wet is not None)
-        self.apply.setEnabled(not self.phase and bool(self._suggested))
+        self.use.setVisible(captured)
+        self.original.setEnabled(idle and captured and not self.debounce.isActive())
+        self.changed.setEnabled(ready)
+        self.apply.setEnabled(ready and bool(self._suggested))
+        self.use.setEnabled(ready)
+        if self.board_page is not None:
+            self.clips.setVisible(captured)
+            self.add_clip.setEnabled(
+                ready and self.pad.currentData() is not None and bool(np.any(self.wet[RATE:]))
+            )
+
+    def _select(self):
+        self.selected_key = self.voice.currentData()
+        self.options = self.edits.setdefault(
+            self.selected_key, dict(self.defaults.get(self.selected_key, {}))
+        )
+        low, high, self.base_pitch = pitch_range(self.selected_key, self.options.get("params"))
+        for ident, (dial, _, default) in self.dials.items():
+            dial.blockSignals(True)
+            if ident == "pitch":
+                dial.setRange(low, high)
+            dial.setValue(self.options.get(ident, default))
+            dial.blockSignals(False)
+        if self.board_page is not None:
+            self.clip_name.setPlaceholderText(self.voice.currentText()[:59] + " clip")
+        self._tune()
+
+    def _tune(self):
+        for ident, (dial, label, _) in self.dials.items():
+            self.options[ident] = dial.value()
+            if ident == "pitch":
+                total = self.base_pitch + dial.value()
+                label.setText(f"{total:+} st" if total else "0 st")
+                dial.setToolTip(
+                    f"Total pitch in semitones. Preset {self.base_pitch:+}, adjustment {dial.value():+}."
+                )
+            else:
+                label.setText(f"{dial.value()}%")
+        own = passes_natural(self.selected_key, self.options["pitch"], self.options.get("params"))
+        self.changed.setText("Play natural voice" if own else "Play changed")
+        if self.dry is not None:
+            self._clear_wet()
+            self.status.setText("Updating voice…")
+            self.debounce.start(250)
+        self._controls()
+
+    def _pads(self):
+        self.pad.clear()
+        for index in self.board_page.empty_pads():
+            self.pad.addItem(f"Pad {index + 1:02d}", index)
+        if not self.pad.count():
+            self.pad.addItem("No free pads")
+
+    def _save_clip(self):
+        index = self.pad.currentData()
+        if self.phase or self.wet is None or index is None:
+            return
+        name = self.clip_name.text().strip() or self.clip_name.placeholderText()
+        try:
+            self.board_page.add_recording(index, name, self.wet[RATE:])
+            self.status.setText(f"Saved to pad {index + 1:02d}")
+            self.clip_name.clear()
+        except (ValueError, OSError) as exc:
+            self.status.setText(f"Could not save clip. {str(exc)[:100]}")
+        self._pads()
+        self._controls()
+
+    def _accept_levels(self):
+        self.recommendation = self._suggested.copy()
+        self.accept()
 
     def _begin_record(self):
         if self.phase:
@@ -222,7 +430,26 @@ class Checkup(QDialog):
     def _replay(self, changed):
         if self.phase or (self.wet if changed else self.dry) is None:
             return
+        self.playback_gain = 1.0
+        if self.match.isChecked() and self.wet is not None:
+            source, other = (self.wet, self.dry) if changed else (self.dry, self.wet)
+            self.playback_gain = _match_gain(source, other)
         self._open("changed" if changed else "original", self.headphones, "output", self._play)
+
+    def _process(self):
+        if self.phase or self.dry is None:
+            return
+        if any(dial.isSliderDown() for dial, _, _ in self.dials.values()):
+            return
+        self.phase = "processing"
+        self.status.setText("Processing on this PC…")
+        self.note.setText("Preparing the two clips for comparison…")
+        self.cancelled.clear()
+        self.future = self.executor.submit(
+            self.renderer.render, self.selected_key, self.dry, dict(self.options), self.cancelled
+        )
+        self._controls()
+        self.timer.start(25)
 
     def _open(self, phase, device, direction, callback):
         self.phase = phase
@@ -237,9 +464,15 @@ class Checkup(QDialog):
             self.stream = cls(callback=callback, **stream_options(device, direction))
             self.stream.start()
             self.deadline = time.monotonic() + 6
-            self.status.setText("Stay quiet…" if phase == "record" else f"Playing {phase}")
+            self.status.setText(
+                {
+                    "record": "Stay quiet…",
+                    "original": "Playing original",
+                    "changed": "Playing preset",
+                }[phase]
+            )
             self.timer.start(25)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - always close a failed device stream
             self._stop()
             self.status.setText(str(exc)[:170])
 
@@ -260,6 +493,8 @@ class Checkup(QDialog):
             raise sd.CallbackAbort
         n = min(frames, LENGTH - self.position)
         output[:n] = samples[self.position : self.position + n, None]
+        if self.playback_gain != 1:
+            output[:n] *= self.playback_gain
         self.position += n
         if self.position == LENGTH:
             raise sd.CallbackStop
@@ -293,26 +528,28 @@ class Checkup(QDialog):
             if self.phase == "record":
                 if not np.isfinite(self.dry).all():
                     raise ValueError("Invalid microphone input.")
-                self.phase = "processing"
-                self.status.setText("Processing on this PC…")
-                self.note.setText("Preparing the two clips for comparison…")
-                self.cancelled.clear()
-                self.future = self.executor.submit(
-                    _convert, self.dry, self.runtime, self.options, self.cancelled
-                )
+                self.phase = ""
+                self._process()
             else:
                 self.status.setText("Ready to compare")
                 self._stop()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - surface worker errors without falling back to raw speech
             self._stop()
             self.status.setText(str(exc)[:170] or "Audio check failed.")
 
-    def _clear(self):
-        for samples in (self.dry, self.wet):
-            if samples is not None:
-                samples.fill(0)
-        self.dry = self.wet = None
+    def _clear_wet(self):
+        if self.wet is not None:
+            self.wet.fill(0)
+            self.wet = None
         self._suggested = {}
+        self.note.clear()
+
+    def _clear(self):
+        self.debounce.stop()
+        self._clear_wet()
+        if self.dry is not None:
+            self.dry.fill(0)
+            self.dry = None
 
     def _stop(self):
         self.timer.stop()
@@ -321,20 +558,24 @@ class Checkup(QDialog):
             self.stream = None
         if self.future is not None:
             self.cancelled.set()
-            try:
+            if self.future.exception() is None:
                 self.future.result()[0].fill(0)
-            except Exception:
-                pass  # Discard a cancelled or failed operation before releasing the engine.
             self.future = None
-        if self.phase in ("record", "processing"):
+        if self.phase == "record":
             self._clear()
+        elif self.phase == "processing":
+            self._clear_wet()
         self.phase = ""
         self._controls()
 
     def done(self, result):
         self._stop()
         self.executor.shutdown(wait=True, cancel_futures=True)
-        if result == self.DialogCode.Accepted:
-            self.recommendation = self._suggested.copy()
         self._clear()
+        self.renderer.close()
+        if result == self.DialogCode.Accepted:
+            original = self.defaults.get(self.selected_key, {})
+            for ident, (dial, _, default) in self.dials.items():
+                if dial.value() != original.get(ident, default):
+                    self.recommendation.setdefault(ident, dial.value())
         super().done(result)

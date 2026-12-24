@@ -35,7 +35,7 @@ def main():
     assert {"WAV","MP3","OGG"} <= set(soundfile.available_formats())
     assert "DmlExecutionProvider" in ort.get_available_providers()
     qt = QApplication([])
-    assert {b"jpeg", b"ico"} <= {bytes(v) for v in QImageReader.supportedImageFormats()}
+    assert {b"jpeg", b"ico", b"webp"} <= {bytes(v) for v in QImageReader.supportedImageFormats()}
     if (root / "assets/VoiceChanger.ico").is_file():
         assert not QIcon("assets/VoiceChanger.ico").isNull()
     for module in ("voicechanger.ui", "voicechanger.engine", "voicechanger.export",
@@ -57,6 +57,7 @@ def main():
         qt.processEvents()
         assert not win.grab().isNull()
     assert win.key == "robot" and not win.live and not win.idle
+    assert all(not tile.image.isNull() for tile in win.tiles.values())
     assert sum(p.loaded for p in win.board.pads)==3
     win.close()
     qt.processEvents()

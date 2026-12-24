@@ -56,6 +56,23 @@ class PadControls(unittest.TestCase):
         self.assertEqual(self.board.volume, 0.34)
         self.assertFalse(self.board.monitor or self.board.send_enabled)
 
+    def test_saved_take_refreshes_one_pad_without_interrupting_pending_imports(self):
+        p = self.page
+        with patch.object(self.board, "prepare", return_value=pad()):
+            p.enqueue([Path("other.wav")], index=2)
+            p.pending[2].result(timeout=2)
+            self.assertNotIn(2, p.empty_pads())
+            with self.assertRaisesRegex(ValueError, "empty"):
+                p.add_recording(2, "Take", pad().samples)
+            p.add_recording(7, "Take", pad().samples)
+            self.assertNotIn(7, p.empty_pads())
+            self.assertIn("Take", p.tiles[7].accessibleName())
+            self.assertIn("recording", p._removal_note(7))
+            self.trigger.assert_not_called()
+            p.tick()
+            self.assertEqual(self.board.pads[2].name, "Test")
+            self.assertEqual(self.board.pads[7].name, "Take")
+
     def test_ogg_drop_into_a_specific_pad(self):
         event = Mock()
         path = self.board.folder / "clip.OGG"

@@ -45,9 +45,15 @@ def _worker(pipe, folder, ms, strength):
 
 
 class Runtime:
-    def __init__(self, folder, cancelled=lambda: False, ms=MS, strength=0.0):
+    def __init__(
+        self, folder, cancelled=lambda: False, ms=MS, strength=0.0, *, benchmark_blocks=None
+    ):
         if ms not in BLOCKS:
             raise ValueError("Unsupported buffer duration")
+        if benchmark_blocks is not None and (
+            type(benchmark_blocks) is not int or benchmark_blocks < 1
+        ):
+            raise ValueError("Choose a positive number of benchmark blocks")
         self.ms = ms
         ctx = mp.get_context("spawn")
         self.folder = Path(folder)
@@ -69,9 +75,36 @@ class Runtime:
             label, self.timings = json.loads(packet)
             if label != "ready" or not self.timings:
                 raise RuntimeError("Voice failed to warm up")
+            if benchmark_blocks is not None:
+                self.timings = self._probe(benchmark_blocks, strength, cancelled)
         except Exception:
             self.close()
             raise
+
+    def _probe(self, count, strength, cancelled):
+        """Auto-tune only. Exercise the warmed worker at real capture cadence.
+
+        Measure the round trip, including both pipe transfers. Use generation
+        zero so the first preview or call always resets the model's history.
+        No microphone, audio stream or recording is involved.
+        """
+        rng = np.random.default_rng(341)
+        times = []
+        due = time.perf_counter()
+        for _ in range(count):
+            data = rng.standard_normal(self.ms * 48, dtype="f") * 0.04
+            delay = due - time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+            if cancelled():
+                raise InterruptedError("Cancelled")
+            start = time.perf_counter()
+            out = self.process(data, 0, 0, strength)
+            times.append(round((time.perf_counter() - start) * 1000, 2))
+            if not np.isfinite(out).all() or not np.any(out):
+                raise RuntimeError("No usable conversion output")
+            due += self.ms / 1000
+        return times
 
     def process(self, audio, ticket, pitch, amount):
         self.pipe.send_bytes(HEADER.pack(ticket, pitch, amount) + audio.tobytes())

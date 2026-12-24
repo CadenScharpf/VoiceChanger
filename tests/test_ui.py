@@ -1,19 +1,19 @@
 """Real Qt controls with an in-memory worker, no displays or hardware endpoints."""
 
-from concurrent.futures import Future
 import json
-from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import call, Mock, patch
 import warnings
+from concurrent.futures import Future
+from pathlib import Path
+from unittest.mock import Mock, call, patch
 
+import soundfile  # noqa: F401
+import soxr  # noqa: F401 - load native bindings before patch.dict restores sys.modules
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
-import soxr  # noqa: F401 - load native bindings before patch.dict restores sys.modules
-import soundfile  # noqa: F401
 
 # sounddevice can enumerate devices at import. Main.scan also imports it locally.
 with patch.dict(sys.modules, {"sounddevice": Mock()}):
@@ -56,6 +56,8 @@ class Controls(unittest.TestCase):
     @staticmethod
     def new_stream(runtime):
         stream = Mock(muted=False, input_level=0.3, output_level=0.2, times=[37], misses=0)
+        stream.output_underruns = 0
+        stream.performance.return_value = ui.assess_buffer(80, [37])
         stream.mute.side_effect = lambda value: setattr(stream, "muted", value)
         stream.healthy.return_value = True
         return stream
@@ -181,12 +183,12 @@ class Controls(unittest.TestCase):
         self.assertEqual(w.key, "radio")
         self.assertIs(w.live, live)
         self.assertTrue(live.muted)
-        live.switch.assert_called_with(w.runtime)
+        live.switch.assert_called_with(w.runtime, settings=w.stream_settings())
         self.worker.close.assert_not_called()
         w.dispatch("voice:demo")
         self.assertIs(w.runtime, self.worker)
         self.assertIsNone(w.pending)
-        live.switch.assert_called_with(self.worker)
+        live.switch.assert_called_with(self.worker, settings=w.stream_settings())
         self.assertEqual(live.start.call_count, 1)
         self.assertTrue(w.send.isChecked() and w.mute.isChecked())
         live.stop.assert_not_called()
@@ -211,6 +213,201 @@ class Controls(unittest.TestCase):
         w.dispatch("panic")
         self.assertFalse(w.board.active)
         self.assertIsNone(w.live)
+
+    def test_draft_controls_cannot_change_what_is_live(self):
+        w = self.window()
+        w.choose("robot")
+        original = w.runtime
+        w.send.click()
+        live = w.live
+        w.controls["mix"][0].setValue(0)
+        w.controls["gain"][0].setValue(121)
+        w.save()
+        self.assertEqual(w.before.runtime, original)
+        self.assertEqual(original.params["mix"], 1)
+        self.assertEqual(live.gain, 1)
+        self.assertEqual(w.pref["robot"]["mix"], 100)
+        self.assertIn("Natural voice", w.banner.info.text())
+        w.tiles["helium"].click()
+        self.assertIs(w.before.runtime, original)
+        self.assertEqual(w.active_name(), "Robot")
+        self.assertTrue(w.changes.isVisible())
+        w.revert.click()
+        self.assertIs(w.runtime, original)
+        self.assertEqual(w.values()["gain"], 100)
+        self.assertEqual(w.values()["mix"], 100)
+        live.switch.assert_not_called()
+        w.tiles["deep"].click()
+        w.controls["pitch"][0].setValue(-3)
+        w.apply_voice.click()
+        live.switch.assert_called_once_with(w.runtime, settings=w.stream_settings())
+        self.assertEqual(live.switch.call_args.kwargs["settings"]["pitch"], -3)
+        self.assertTrue(w.sending)
+        self.assertEqual(w.active_name(), "Deep")
+        self.assertEqual(w.pref["deep"]["pitch"], -3)
+        self.assertTrue(original._closed)
+
+    def test_preview_of_draft_stops_send_and_never_rearms_implicitly(self):
+        w = self.window()
+        self.worker.ms = ui.MS
+        for apply in (True, False):
+            w.choose("demo")
+            w.send.click()
+            sending = w.live
+            w.tiles["radio"].click()
+            w.preview.click()
+            sending.stop.assert_called_once()
+            preview = w.live
+            preview.start.assert_called_once_with(5, 6, send=False)
+            self.assertFalse(w.send.isEnabled())
+            self.assertEqual(w.active_name(), "Radio")
+            (w.apply_voice if apply else w.revert).click()
+            self.assertTrue(w.send.isEnabled())
+            self.assertFalse(w.sending)
+            self.assertIs(w.live, preview)
+            self.assertEqual(w.key, "radio" if apply else "demo")
+            w.send.click()
+            w.live.start.assert_called_once_with(5, 7, send=True)
+            w.disarm()
+
+    def test_hotkey_replaces_draft_and_panic_restores_last_committed_tuning(self):
+        w = self.window()
+        w.send.click()
+        w.tiles["robot"].click()
+        w.dispatch("voice:radio")
+        self.assertEqual(w.active_name(), "Radio")
+        self.assertIsNone(w.before)
+        w.live.switch.assert_called_once()
+        w.tiles["natural"].click()
+        w.dispatch("panic")
+        self.assertEqual(w.key, "radio")
+        self.assertIsNone(w.live)
+        self.assertIsNone(w.before)
+        self.assertEqual(w.pref["last"], "radio")
+
+    def test_delayed_ai_selection_cannot_apply_after_panic(self):
+        w = self.window()
+        w.choose("radio")
+        w.send.click()
+        w.paths["second"] = self.home / "second"
+        w.names["second"] = "Second"
+        future = Future()
+        w.pool.submit.return_value = future
+        w.choose("second")
+        w.dispatch("panic")
+        candidate = Mock(folder=w.paths["second"])
+        future.set_result(candidate)
+        w.tick()
+        candidate.close.assert_called_once()
+        self.assertEqual(w.key, "radio")
+        self.assertIsNone(w.live)
+        self.assertIsNone(w.before)
+
+    def test_pitch_ranges_change_without_overwriting_per_voice_tuning(self):
+        w = self.window()
+        slider, text = w.controls["pitch"]
+        for key, lo, hi in (
+            ("helium", -12, 3),
+            ("high", -12, 7),
+            ("deep", -7, 12),
+            ("demonic", -4, 12),
+        ):
+            w.choose(key)
+            self.assertEqual((slider.minimum(), slider.maximum()), (lo, hi))
+        w.choose("high")
+        slider.setValue(-5)
+        self.assertIn("Natural voice", w.banner.info.text())
+        self.assertIn("0 st total", text.text())
+        w.choose("robot")
+        self.assertEqual((slider.minimum(), slider.maximum()), (-12, 12))
+        self.assertNotIn("Natural voice", w.banner.info.text())
+        w.choose("high")
+        self.assertEqual(slider.value(), -5)
+
+    def test_snapshots_copy_tuning_and_have_independent_shortcuts(self):
+        w = self.window()
+        w.choose("robot")
+        with (
+            patch.object(
+                ui.QInputDialog, "getText", side_effect=[("Bass", True), ("Bright", True)]
+            ),
+            patch.object(w, "snapshot_menu"),
+        ):
+            w.controls["pitch"][0].setValue(-5)
+            w.runtime.set_params({"robot_hz": 34})
+            w.new_snapshot()
+            w.controls["pitch"][0].setValue(6)
+            w.runtime.set_params({"robot_hz": 96})
+            w.new_snapshot()
+        bass, bright = list(w.snapshots)
+        self.assertEqual(len(json.loads(w.settings.read_text("utf8"))["snapshots"]), 2)
+        self.assertIn("Bass", w.actions()["snapshot:" + bass])
+        w.send.click()
+        for key, pitch, hz in ((bass, -5, 34), (bright, 6, 96)):
+            w.dispatch("snapshot:" + key)
+            self.assertEqual(w.runtime.params["robot_hz"], hz)
+            self.assertEqual(w.live.switch.call_args.kwargs["settings"]["pitch"], pitch)
+            self.assertIsNone(w.before)
+        w.hooks = Mock()
+        w.keys["snapshot:" + bass] = "F3"
+        w.remove_snapshot(bass)
+        self.assertNotIn("snapshot:" + bass, w.keys)
+        self.assertIn(bright, w.snapshots)
+        w.hooks.register.assert_called_once_with("snapshot:" + bass, "")
+        w.hooks = None
+
+    def test_game_overlay_tracks_live_voice_mute_and_clips_without_taking_focus(self):
+        w = self.window()
+        self.assertIsNone(w.overlay)
+        w.overlay = ui.GameOverlay()
+        w.overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        w.overlay_enabled.setChecked(True)
+        w.send.click()
+        self.assertTrue(w.overlay.isVisible())
+        self.assertTrue(w.overlay.windowFlags() & Qt.WindowType.WindowTransparentForInput)
+        self.assertTrue(w.overlay.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+        w.tiles["helium"].click()
+        self.assertEqual(w.overlay.voice.text(), "Demo")
+        w.mute.click()
+        w.trigger(0)
+        self.assertIn("muted", w.overlay.route.text())
+        self.assertIn("Applause", w.overlay.clips.text())
+        w.trigger(1, preview=True)
+        self.assertIn("Live   ·   Applause", w.overlay.clips.text())
+        self.assertIn("Private   ·   Buzzer", w.overlay.clips.text())
+        w.dispatch("panic")
+        self.assertFalse(w.overlay.isVisible())
+
+    def test_bypass_warning_survives_drafts_and_mute_works_in_modal(self):
+        w = self.window()
+        w.choose("high")
+        w.controls["pitch"][0].setValue(-5)
+        w.send.click()
+        w.tiles["deep"].click()
+        self.assertIn("Natural", w.active_name())
+        with patch.object(ui.QApplication, "activeModalWidget", return_value=Mock()):
+            w.dispatch("mute")
+            self.assertTrue(w.live.muted)
+            w.dispatch("mute")
+            self.assertTrue(w.live.muted)
+
+    def test_guided_probe_is_opt_in_and_cannot_overlap_normal_routes(self):
+        with patch.object(ui, "CableCheck") as check:
+            w = self.window()
+            w.setup.click()
+            self.assertEqual(w.pages.currentIndex(), 3)
+            check.assert_not_called()
+            w.cable_check.click()
+            check.return_value.start.assert_called_once_with(w.cable)
+            self.assertFalse(
+                w.send.isEnabled() or w.preview.isEnabled() or w.private_check.isEnabled()
+            )
+            w.trigger(0)
+            self.assertFalse(w.board.active)
+            w.dispatch("panic")
+            check.return_value.stop.assert_called_once()
+            self.assertIsNone(w.probe)
+            self.live.assert_not_called()
 
     def test_idle_pad_only_opens_headphones_and_stops_on_arm(self):
         w = self.window()

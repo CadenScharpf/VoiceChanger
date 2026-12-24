@@ -2,24 +2,27 @@
 
 **Windows preview · Product requirements and current status**
 
-## Current build
+## Current build · v0.2
 
 The main view shows the selected voice, pitch, volume and private mic check. **Fine-tune** opens the additional controls available for that voice. **Add voice** groups local import, Downloads and the optional English model. Preview and Send are always accessible. Live meters and mute controls appear only while a route is active. Detailed timings are in Settings.
 
-Playback uses the Windows high-resolution performance counter and a bounded startup delay based on processing times. A soft limiter keeps the final mix below full scale. A five-millisecond ramp smooths volume changes. The AI pitch estimator corrects isolated octave jumps between consistent voiced frames.
+Playback uses the Windows high-resolution performance counter and a bounded startup delay based on processing times. A soft limiter keeps the final mix below full scale. A five-millisecond ramp smooths volume changes. The gate holds word endings for 120 ms and fades over 60 ms. The AI worker skips digital silence after draining two blocks. Pitch repair corrects isolated octave jumps and fills a single missing estimate only between stable voiced frames.
 
 | Area | Implemented in the preview |
 | --- | --- |
 | Voice library | Search, favorites, recents, artwork, separate tuning and a global shortcut per voice. Import a trusted RVC v2 ZIP or a PTH with an optional index. Review recent Downloads candidates on demand or opt into watching that folder. |
-| Live voice | Natural, Radio, Robot, Demonic, Helium, Deep, Echo, Megaphone and High, plus a four-stage custom chain. Keep one AI voice warm when changing to an effect. Selecting a card immediately changes the active voice, including during a call. |
-| Voice setup | Four-second in-memory microphone check with private original and processed replay. Gate and gain suggestions require explicit acceptance. The AI buffer test tries 60, 80 and 120 ms in order until a candidate has 15% headroom across six warm blocks. |
+| Live voice | Natural, Radio, Robot, Demonic, Helium, Deep, Echo, Megaphone and High, plus a four-stage custom chain. During Send, card selection and tuning create a draft. Apply live commits it, Cancel discards it, and Preview stops transmission. Voice and snapshot shortcuts switch immediately. |
+| Voice setup | Compare voices and tuning on a single four-second take, with optional level matching. Save three seconds to an empty pad on explicit request. The AI buffer test tries 60, 80 and 120 ms using 32 paced worker round trips per candidate. Require 15% headroom at p95 and no processing deadlines missed. |
+| Game overlay | Optional click-through window in a chosen corner. Show the active voice, mute state and live or private clips. Support windowed and borderless games. |
+| Discord setup | Guide device selection and private mic check. On request, send a short Spring clip with the mic off and verify the return at CABLE Output. Refuse a busy cable and clear the in-memory test capture on stop. |
+| Browser demo | Reuse the latest recording or upload while switching samples, compare the original, save up to nine named tunings with shortcuts, and add a rendered clip to the board. Audio stays in the tab. Only named settings persist. |
 | Soundboard | Twelve local pads for WAV, MP3 or OGG, four simultaneous sounds, per-pad trim, loop, gain and binding. Independent headphone and Discord levels, master level and three starter effects. |
 | Windows | Configurable global keys, tray, opt-in sign-in launch, single instance per library, rescan after device loss and explicit rearming. One unsigned offline installer includes the original standard VB-CABLE wizard. |
 | AI downloads | Optional [VCTK p231 test model](https://huggingface.co/Nekochu/RVC-VCTK_Voice-sample). Download requires confirmation and uses pinned file size and SHA-256. Speaker authorization for general distribution has not been established. No voice-specific weights are bundled. |
 
 This preview stops transmission when switching to a private voice preview or when a route fails. Click Send again to resume. Mic mute leaves clips available. Stop all clears both branches. The default panic key is Ctrl+Alt+Backspace. The displayed processing time excludes Windows buffers, VB-CABLE and Discord.
 
-**Release work remains.** Test a clean Windows machine, full upgrade and removal, sustained game load and two-person speech quality. Verify end-to-end latency against the targets below. Confirm model and driver permissions before publication and sign the finished installer. A CPU-only AI fallback, a commissioned original catalog voice and a separate audition-and-apply flow remain design goals.
+**Release work remains.** Test a clean Windows machine, full upgrade and removal, sustained game load and two-person speech quality. Verify end-to-end latency against the targets below. Confirm model and driver permissions before publication and sign the finished installer. A CPU-only AI fallback and a commissioned original catalog voice remain design goals.
 
 **The demo** — Import a locally downloaded RVC ZIP and preview it in headphones. Join a Discord call, switch from Radio to the imported voice, then trigger a sound while speaking. A second person should hear the change and the clip together, once each, without hearing their own voice back. Keep the same Discord input selected throughout.
 
@@ -109,7 +112,7 @@ Keep **Send**, **Mute mic**, **Stop clips**, **Panic** and both meters visible a
 | Action | What reaches the virtual mic | What changes locally |
 | --- | --- | --- |
 | Select Natural | Unprocessed speech plus clips, subject to mute and Send | Clearly label the natural voice |
-| Preview a voice or clip | No preview audio. Suspend the mic send while auditioning a different voice. | Headphones only. Apply or cancel to resume the chosen voice. |
+| Preview a voice or clip | No preview audio. Private voice audition stops Send. A private pad preview leaves an existing mic route alone. | Headphones only. Apply or cancel a voice draft, then explicitly press Send to resume. |
 | Mute mic | Clips only | Silence mic monitoring too |
 | Stop clips | Current mic state continues | Stop every pad and clip preview |
 | Panic | Silence from this app | Stop playback, flush queues, disable monitoring and latch Send off until explicitly enabled |

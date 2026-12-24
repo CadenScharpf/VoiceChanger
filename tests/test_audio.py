@@ -97,6 +97,45 @@ class AudioQueue(unittest.TestCase):
         self.converted = np.full(SAMPLES, 0.25, dtype="f")
         self.live.runtime.process.return_value = self.converted
 
+    def test_output_underruns_include_monitor_and_age_out_of_recommendations(self):
+        live = self.live
+        live.times.extend([24] * 32)
+        block = np.zeros((audio.TICK, 2), dtype="f")
+        with patch.object(audio.time, "perf_counter", return_value=10):
+            live.play(block, len(block), None, Mock(output_underflow=True))
+            live.monitor(block, len(block), None, Mock(output_underflow=True))
+            live.play(block, len(block), None, Mock(output_underflow=False))
+            self.assertEqual((live.misses, live.output_underruns), (2, 2))
+            self.assertEqual(live.performance().misses, 2)
+            self.assertFalse(live.performance().stable)
+        with patch.object(audio.time, "perf_counter", return_value=21):
+            self.assertTrue(live.performance().stable)
+            self.assertEqual(live.performance().misses, 0)
+            self.assertEqual(live.misses, 2)
+
+    def test_runtime_switch_uses_new_settings_from_the_first_block(self):
+        live = self.live
+        live.times.extend([43, 57])
+        live._miss()
+        worker = Mock(ms=10)
+        worker.process.return_value = np.full(audio.TICK, 0.25, dtype="f")
+        settings = {"pitch": -2, "gain": 0.5, "strength": 0.3, "brightness": 0, "gate_db": -90}
+        live.switch(worker, settings=settings)
+        self.assertFalse(live.times)
+        self.assertEqual(live.performance().misses, 0)
+        self.assertEqual(live.misses, 1)
+        data = np.full((audio.TICK, 1), 0.0002, dtype="f")
+        live.capture(data, len(data), None, False)
+        drain(live)
+        args = worker.process.call_args.args
+        np.testing.assert_array_equal(args[0], data[:, 0])
+        self.assertEqual(args[1:], (live.ticket, -2, 0.3))
+        live.active = live.primed = True
+        np.testing.assert_array_equal(render(live), 0.125)
+        with self.assertRaises(ValueError):
+            live.switch(Mock(), settings={"muted": True})
+        self.assertIs(live.runtime, worker)
+
     def test_renderer_outputs_only_current_converted_frames(self):
         live = self.live
         capture(live)

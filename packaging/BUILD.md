@@ -15,7 +15,7 @@ The build writes `dist\VoiceChanger-Setup.exe` and `dist\VoiceChanger-Setup.sha2
 .\.venv\Scripts\python.exe packaging\build.py --refresh
 ~~~
 
-This reuses the verified base archive in `work\package`, recompiles setup and refreshes the project source, icon, starter pad WAVs and installation notes. Use a full build after changing the dependency lock, ONNX assets, Python runtime, VB-CABLE version, or base archive rules. `--skip-smoke` skips extraction and runtime testing for quick iterations. Integrity verification still runs.
+This reuses the verified base archive in `work\package`, recompiles setup and refreshes the project source, icon, voice artwork, starter pad WAVs and installation notes. Use a full build after changing the dependency lock, ONNX assets, Python runtime, VB-CABLE version, or base archive rules. `--skip-smoke` skips extraction and runtime testing for quick iterations. Integrity verification still runs.
 
 The default smoke test calls the actual extraction code in a temporary workspace and runs the packaged interpreter with a minimal search path. It checks Qt, WAV and MP3 support, the RVC engine, DirectML provider availability, worker startup, ONNX export and a failed import in a disposable AppContainer. It does not install the app, run the driver wizard, record audio, open a Discord call or load a user voice. For a read-only package integrity check, run the setup executable with the `/verify` argument and check its exit code.
 
