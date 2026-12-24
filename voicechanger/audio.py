@@ -1,0 +1,326 @@
+"""WASAPI mic conversion with independent virtual and headphone mixes."""
+
+import itertools
+import queue
+import threading
+import time
+from collections import deque
+
+import numpy as np
+import sounddevice as sd
+
+from .effects import Tone
+from .runtime import BLOCKS, MS
+
+RATE = 48000
+TICK = 480
+TICKETS = itertools.count(1)
+
+
+def devices():
+    inputs, outputs, cable = {}, {}, {}
+    for i, d in enumerate(sd.query_devices()):
+        if sd.query_hostapis(d["hostapi"])["name"] != "Windows WASAPI":
+            continue
+        name = d["name"]
+        low = name.lower()
+        if "vb-audio" in low or "cable" in low:
+            if low.startswith("cable input ") and d["max_output_channels"]:
+                cable["send"] = i
+            if low.startswith("cable output ") and d["max_input_channels"]:
+                cable["receive"] = i
+            continue
+        if "steam streaming" in low or "stereo mix" in low:
+            continue
+        if d["max_input_channels"]:
+            inputs[name] = i
+        if d["max_output_channels"]:
+            outputs[name] = i
+    return inputs, outputs, cable
+
+
+def stream_options(device, direction):
+    d = sd.query_devices(device)
+    return {
+        "device": device,
+        "samplerate": RATE,
+        "blocksize": TICK,
+        "channels": min(2, d[f"max_{direction}_channels"]),
+        "dtype": "float32",
+        "latency": "low",
+        "extra_settings": sd.WasapiSettings(auto_convert=True),
+    }
+
+
+def _ticks(runtime):
+    ms = getattr(runtime, "ms", MS)
+    return (ms if ms in (10, *BLOCKS) else MS) // 10
+
+
+class _Gate:
+    """Peak gate with a hold and short release to preserve word endings."""
+
+    def __init__(self):
+        self.hold = 0
+        self.level = 0.0
+
+    def process(self, x, threshold):
+        if threshold <= -90:
+            self.level = 1.0
+            return x
+        if np.max(np.abs(x)) >= 10 ** (threshold / 20):
+            self.hold = 10
+            self.level = 1.0
+            return x
+        if self.hold:
+            self.hold -= 1
+            return x
+        if not self.level:
+            return np.zeros_like(x)
+        before = self.level
+        self.level = max(0.0, before - 0.25)
+        return x * np.linspace(before, self.level, len(x), dtype="f")
+
+
+class Live:
+    def __init__(self, runtime, pitch=0, strength=0.0, gain=1.0):
+        self.runtime = runtime
+        self.ticks = _ticks(runtime)
+        self.pitch, self.strength, self.gain = pitch, strength, gain
+        self.gate_db = -60.0
+        self.brightness = 0.0
+        self.board = None
+        self.monitor_device = None
+        self.hear_self = False
+        self.sending = False
+        self._monitor = deque(maxlen=3)
+        self._swap = threading.Lock()
+        self.input_level = self.output_level = 0.0
+        self.times = deque(maxlen=100)
+        self.misses = 0
+        self.inbox = queue.Queue(maxsize=self.ticks + 3)
+        self.outbox = deque(maxlen=self.ticks * 2 + 3)
+        self.streams = []
+        self.active = False
+        self.muted = False
+        self.ticket = next(TICKETS)
+        self.error = ""
+        self.primed = False
+        self.begin = 0.0
+        self.quiet = True
+        self.thread = None
+        self.last_input = self.last_output = 0.0
+
+    def switch(self, runtime):
+        """Keep devices and clip playback running. The caller owns both runtimes."""
+        with self._swap:
+            self.runtime = runtime
+            self.ticks = _ticks(runtime)
+            self.inbox = queue.Queue(maxsize=self.ticks + 3)
+            self.outbox = deque(maxlen=self.ticks * 2 + 3)
+            self.times.clear()
+            self.flush()
+
+    def start(self, mic, destination, *, send=False, inject=False):
+        inputs, outputs, cable = devices()
+        if send:
+            if destination is None or destination != cable.get("send") or "receive" not in cable:
+                raise ValueError("Select the VB-CABLE playback endpoint")
+            if self.monitor_device is not None and self.monitor_device not in outputs.values():
+                raise ValueError("Select physical headphones for monitoring")
+        elif destination not in outputs.values():
+            raise ValueError("Choose physical headphones for private preview")
+        if not inject and mic not in inputs.values():
+            raise ValueError("Select a physical microphone")
+        self.sending = send
+        self.active = True
+        try:
+            output = sd.OutputStream(callback=self.play, **stream_options(destination, "output"))
+            self.streams.append(output)
+            if send and self.monitor_device is not None:
+                self.streams.append(
+                    sd.OutputStream(
+                        callback=self.monitor, **stream_options(self.monitor_device, "output")
+                    )
+                )
+            if not inject:
+                self.streams.append(
+                    sd.InputStream(callback=self.capture, **stream_options(mic, "input"))
+                )
+            self.thread = threading.Thread(target=self._process, daemon=True)
+            self.thread.start()
+            self.last_input = self.last_output = time.monotonic()
+            for stream in self.streams:
+                stream.start()
+        except Exception:
+            self.stop()
+            raise
+
+    def capture(self, data, frames, timing, status):
+        self.last_input = time.monotonic()
+        ticket = self.ticket
+        if not self.active or self.muted:
+            return
+        if status:
+            self.misses += 1
+        # Mono microphones are sometimes exposed as stereo with an empty right side.
+        x = data[:, 0].copy()
+        self.input_level = max(float(np.max(np.abs(x))), self.input_level * 0.89)
+        try:
+            self.inbox.put_nowait((ticket, x, self.last_input))
+        except queue.Full:
+            self.misses += 1
+            self.flush()
+
+    def _process(self):
+        parts = []
+        last = None
+        try:
+            while self.active:
+                try:
+                    ticket, part, when = self.inbox.get(timeout=0.01)
+                except queue.Empty:
+                    continue
+                if last != ticket:
+                    parts.clear()
+                    last = ticket
+                    gate = _Gate()
+                    tone = Tone()
+                with self._swap:
+                    if not self.active or ticket != self.ticket or self.muted:
+                        continue
+                    runtime, ticks = self.runtime, self.ticks
+                    outbox = self.outbox
+                parts.append(gate.process(part, self.gate_db))
+                if len(parts) < ticks:
+                    continue
+                t = time.perf_counter()
+                try:
+                    converted = runtime.process(
+                        np.concatenate(parts), ticket, self.pitch, self.strength
+                    )
+                except Exception:
+                    if ticket != self.ticket:
+                        continue
+                    raise
+                finally:
+                    parts.clear()
+                if not self.active or self.muted or ticket != self.ticket:
+                    continue
+                self.times.append(1000 * (time.perf_counter() - t))
+                if time.monotonic() - when > 0.175:
+                    self.misses += 1
+                    self.flush()
+                    continue
+                if converted.shape != (ticks * TICK,) or not np.isfinite(converted).all():
+                    raise RuntimeError("Invalid audio. Voice muted.")
+                # An all-zero block is the engine's idle fast path. It returns far
+                # sooner than speech. Don't let it run the playback clock ahead.
+                self.quiet = not np.any(converted)
+                if self.quiet and ticks > 1:
+                    continue
+                converted = tone.process(converted, self.brightness)
+                converted = np.clip(converted * self.gain, -0.96, 0.96)
+                while len(outbox) > max(2, ticks):
+                    try:
+                        outbox.popleft()
+                    except IndexError:
+                        break
+                    self.misses += 1
+                if not self.primed and not outbox:
+                    self.begin = time.monotonic() + (0.005 if ticks == 1 else 0.015)
+                for i in range(0, len(converted), TICK):
+                    outbox.append((ticket, converted[i : i + TICK]))
+        except Exception as exc:
+            self.error = str(exc) or "Voice worker disconnected"
+            self.active = False
+            self.flush()
+
+    def _voice(self):
+        if not self.active or self.muted:
+            return
+        if not self.primed:
+            if not self.outbox or self.last_output < self.begin:
+                return
+            self.primed = True
+        try:
+            ticket, x = self.outbox.popleft()
+        except IndexError:
+            if not self.quiet:
+                self.misses += 1
+            self.primed = False
+            return
+        if ticket == self.ticket and not self.muted and self.active:
+            return (ticket, x)
+
+    def _mix(self, out, frames, destination, voice):
+        # Clips never pass through pitch, gate, mic volume, or the mic mute.
+        out.fill(0)
+        if not self.active:
+            return
+        try:
+            mix = None if self.board is None else self.board.render(frames, destination)
+            if voice is not None and voice[0] == self.ticket and not self.muted:
+                mix = voice[1] if mix is None else mix + voice[1]
+            if mix is None or not self.active:
+                return
+            if mix.shape != (frames,) or not np.isfinite(mix).all():
+                raise ValueError("Invalid output mix")
+            out[:] = np.clip(mix, -0.98, 0.98)[:, None]
+        except Exception as exc:
+            out.fill(0)
+            self.error = str(exc) or "Mixer failure"
+            self.active = False
+            self.flush()
+
+    def play(self, out, frames, timing, status):
+        self.last_output = time.monotonic()
+        voice = self._voice()
+        if self.sending and self.hear_self and voice is not None:
+            self._monitor.append(voice)
+        self._mix(out, frames, "send" if self.sending else "local", voice)
+        self.output_level = max(self.output_level * 0.89, float(np.max(np.abs(out))))
+
+    def monitor(self, out, frames, timing, status):
+        """Independent local clip cursor. Only processed mic frames can be heard."""
+        voice = None
+        if self.hear_self:
+            try:
+                voice = self._monitor.popleft()
+            except IndexError:
+                pass
+        else:
+            self._monitor.clear()
+        self._mix(out, frames, "local", voice)
+
+    def flush(self):
+        self.ticket = next(TICKETS)
+        self.quiet = True
+        self.outbox.clear()
+        self._monitor.clear()
+        self.primed = False
+        self.input_level = self.output_level = 0.0
+
+    def mute(self, flag):
+        self.muted = flag
+        self.flush()
+
+    def healthy(self):
+        if time.monotonic() - min(self.last_input, self.last_output) > 1.5 or not all(
+            s.active for s in self.streams
+        ):
+            self.error = self.error or "Audio device disconnected. Choose the route again."
+        return not self.error
+
+    def stop(self):
+        self.active = False
+        self.flush()
+        for stream in reversed(self.streams):
+            try:
+                stream.abort()
+                stream.close()
+            except sd.PortAudioError:
+                pass
+        self.streams.clear()
+        if self.thread:
+            self.thread.join(2.2)

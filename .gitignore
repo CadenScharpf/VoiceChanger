@@ -1,0 +1,36 @@
+# Per-machine Python environment, developer workspace and downloaded dependencies
+/.venv/
+/work/
+/assets/reader/
+/assets/*.onnx
+/assets/.fetch-*/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+/build/
+/dist/
+
+# Private voices, local preferences, temporary artifacts and audio
+/.local/
+*.pth
+*.index
+*.safetensors
+*.onnx
+*.bin
+*.zip
+*.wav
+!/assets/pads/Applause.wav
+!/assets/pads/Buzzer.wav
+!/assets/pads/Spring.wav
+*.mp3
+*.ogg
+*.dat
+*.pcm
+*.exe
+*.lnk
+*.flac
+*.log
+.env
+.env.*
+!.env.example
