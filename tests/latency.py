@@ -10,7 +10,9 @@ from voicechanger.library import voices
 from voicechanger.runtime import Runtime, BLOCKS
 
 
-def exercise(runtime, blocks, blend):
+def exercise(runtime, blocks, blend, trials=4):
+    if trials < 1 or blocks < trials * 6:
+        raise ValueError("Use at least six active blocks per trial.")
     live = Live(runtime, 4, blend)
     rng = np.random.default_rng(620)
     data = rng.standard_normal((TICK, 1), dtype="f") * 0.04
@@ -24,9 +26,9 @@ def exercise(runtime, blocks, blend):
         gaps = total = 0
         # Alternate quiet and busy so the test also covers restarting conversion.
         ticks = live.ticks
-        span = (blocks // 4 + 6) * ticks
+        span = (blocks // trials + 6) * ticks
         epoch = time.perf_counter()
-        for k in range(span * 4):
+        for k in range(span * trials):
             time.sleep(max(0, epoch + k * 0.01 - time.perf_counter()))
             pos = k % span
             active = pos >= 6 * ticks
@@ -35,7 +37,7 @@ def exercise(runtime, blocks, blend):
                 first = True
             live.capture(data if active else zero, TICK, None, False)
             live.play(dest, TICK, None, False)
-            if k < 6*ticks:
+            if k < 6 * ticks:
                 assert not dest.any(), "Unexpected output before first active block"
             if live.error:
                 raise RuntimeError(live.error)
@@ -47,7 +49,7 @@ def exercise(runtime, blocks, blend):
                 if pos >= 11 * ticks:
                     gaps += int(not audible)
                     total += 1
-        assert len(onset) == 4, f"Missing converted output: {onset}"
+        assert len(onset) == trials, f"Missing converted output: {onset}"
         print(
             "block",
             runtime.ms,
@@ -55,6 +57,8 @@ def exercise(runtime, blocks, blend):
             blend,
             "warm onsets (ms)",
             onset,
+            "onset p50/95",
+            np.round(np.percentile(onset, [50, 95]), 1),
             "processing p50/95",
             np.round(np.percentile(live.times, [50, 95]), 1),
             "misses",
@@ -74,9 +78,10 @@ if __name__ == "__main__":
     args.add_argument("--ms", type=int, choices=BLOCKS, default=60)
     args.add_argument("--blocks", type=int, default=100)
     args.add_argument("--blend", type=float, default=0.0)
+    args.add_argument("--trials", type=int, default=4)
     options = args.parse_args()
     engine = Runtime(voices()[0], ms=options.ms)
     try:
-        exercise(engine, options.blocks, options.blend)
+        exercise(engine, options.blocks, options.blend, options.trials)
     finally:
         engine.close()

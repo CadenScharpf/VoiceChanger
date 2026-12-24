@@ -14,6 +14,7 @@ import torch
 from safetensors.torch import load_file
 
 from infer.module.models import SynthesizerTrnMs768NSFsid
+from .quality import fix_octaves
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 ARCHES = {
@@ -109,7 +110,9 @@ def session(model, threads, adapter=None):
         providers.insert(0, ("DmlExecutionProvider", {"device_id": str(adapter)}))
     obj = ort.InferenceSession(str(ASSETS / model), options, providers=providers)
     if adapter is not None and "DmlExecutionProvider" not in obj.get_providers():
-        raise RuntimeError("DirectML unavailable. Check the graphics driver before reloading the voice.")
+        raise RuntimeError(
+            "DirectML unavailable. Check the graphics driver before reloading the voice."
+        )
     return obj
 
 
@@ -149,8 +152,11 @@ class Engine:
         self.pool = ThreadPoolExecutor(1)
         self.win = torch.hann_window(1024)
         self.mel = mel_filter()
+        self.pitch_bins = np.arange(-4, 5)
+        self.pitch_rows = np.arange(32)[:, None]
         self.step = ms // 10
         self.history = 64
+        self.mask = np.ones((1, self.history * 160), dtype=np.int64)
         self.n = self.step * 480
         self.cross = 960
         self.seek = 480
@@ -175,11 +181,11 @@ class Engine:
         mel = (self.mel @ spec).clamp_min_(1e-5).log_()
         probs = self.pitch.run(None, {"input": mel[None].numpy()})[0][0]
         best = probs.argmax(1)
-        region = best[:, None] + np.arange(-4, 5)
-        weights = np.pad(probs, ((0, 0), (4, 4)))[np.arange(len(best))[:, None], region + 4]
+        region = best[:, None] + self.pitch_bins
+        weights = np.pad(probs, ((0, 0), (4, 4)))[self.pitch_rows, region + 4]
         cents = (weights * (1997.379408 + 20 * region)).sum(1) / np.maximum(weights.sum(1), 1e-8)
         f0 = np.where(probs.max(1) > 0.03, 10 * np.exp2(cents / 1200), 0).astype("f")
-        return torch.from_numpy(f0[:-1])
+        return torch.from_numpy(fix_octaves(f0)[:-1])
 
     @torch.inference_mode()
     def convert(self, block, semitones=0, strength=0, force=False):
@@ -200,7 +206,7 @@ class Engine:
         self.previous[:] = block[-960:]
         task = self.pool.submit(self.estimate_pitch)
         wave = self.x[None, :]
-        feed = {"input_values": wave, "attention_mask": np.ones(wave.shape, dtype=np.int64)}
+        feed = {"input_values": wave, "attention_mask": self.mask}
         feat = torch.from_numpy(self.content.run(None, feed)[0][0])
         if self.index and strength > 0:
             start = (self.history - self.step - 10) // 2

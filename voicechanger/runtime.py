@@ -76,6 +76,9 @@ class Runtime:
     def process(self, audio, ticket, pitch, amount):
         self.pipe.send_bytes(HEADER.pack(ticket, pitch, amount) + audio.tobytes())
         if not self.pipe.poll(2):
+            # This worker may still respond later. Its reply must never be
+            # mistaken for the first block of the next preview or call.
+            self.close()
             raise TimeoutError("Voice stalled. Stop and reload it.")
         data = self.pipe.recv_bytes()
         if len(data) != self.ms * 48 * 4:

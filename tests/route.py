@@ -22,7 +22,7 @@ def main():
     peaks = []
 
     def measure(x, frames, stamp, status):
-        peaks.append((time.monotonic(), float(np.max(np.abs(x)))))
+        peaks.append((time.perf_counter(), float(np.max(np.abs(x)))))
 
     try:
         with sd.InputStream(callback=measure, **stream_options(cable["receive"], "input")):
@@ -32,10 +32,10 @@ def main():
                 live = Live(rt, 5, strength, 0.08)
                 rng = np.random.default_rng(47)
                 live.start(None, cable["send"], send=True, inject=True)
-                t0 = time.monotonic()
+                t0 = time.perf_counter()
                 try:
                     for k in range(400):
-                        time.sleep(max(0, t0 + k * 0.01 - time.monotonic()))
+                        time.sleep(max(0, t0 + k * 0.01 - time.perf_counter()))
                         # Numeric test fixture, confined to the virtual endpoint.
                         live.capture(0.04 * rng.standard_normal((480, 1), dtype="f"), 480, None, False)
                     live.mute(True)

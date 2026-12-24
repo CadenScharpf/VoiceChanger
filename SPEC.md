@@ -4,6 +4,10 @@
 
 ## Current build
 
+The main view shows the selected voice, pitch, volume and private mic check. **Fine-tune** opens the additional controls available for that voice. **Add voice** groups local import, Downloads and the optional English model. Preview and Send are always accessible. Live meters and mute controls appear only while a route is active. Detailed timings are in Settings.
+
+Playback uses the Windows high-resolution performance counter and a bounded startup delay based on processing times. A soft limiter keeps the final mix below full scale. A five-millisecond ramp smooths volume changes. The AI pitch estimator corrects isolated octave jumps between consistent voiced frames.
+
 | Area | Implemented in the preview |
 | --- | --- |
 | Voice library | Search, favorites, recents, artwork, separate tuning and a global shortcut per voice. Import a trusted RVC v2 ZIP or a PTH with an optional index. Review recent Downloads candidates on demand or opt into watching that folder. |
@@ -29,7 +33,7 @@ Build a Windows 11 x64 desktop app that mixes the processed microphone and sound
 
 ### First voice
 
-Use **Voices → Import voice** for a compatible, authorized RVC model. The app keeps the prepared files in a private library on the user's PC. The examples below describe compatibility targets. The repository does not include those models or imply an affiliation with their creators.
+Use **Add voice → Import voice from file** for a compatible, authorized RVC model. The app keeps the prepared files in a private library on the user's PC. The examples below describe compatibility targets. The repository does not include those models or imply an affiliation with their creators.
 
 | Option | Decision for the first build |
 | --- | --- |
@@ -133,7 +137,7 @@ Run inference in a separate local worker. Warm the new voice before switching. A
 
 ### Local custom voice import
 
-1. **Choose a file.** Open **Voices → Import local model** or drag in a ZIP, a loose RVC inference `.pth`, or a `.pth` and `.index` together. Start with RVC v2. Identify the architecture and sample rate from validated model data. Explain unsupported formats, training checkpoints and index-only selections.
+1. **Choose a file.** Open **Add voice → Import voice from file** or drag in a ZIP, a loose RVC inference `.pth`, or a `.pth` and `.index` together. Start with RVC v2. Identify the architecture and sample rate from validated model data. Explain unsupported formats, training checkpoints and index-only selections.
 2. **Find the voice.** Search subfolders inside the ZIP without requiring manual extraction. Match the voice and index by voice name and compatible dimensions. Show both filenames. If several candidates fit, let the user select a voice and its index or continue without retrieval. Never guess between ambiguous matches.
 3. **Review and prepare.** Show an editable name, local storage requirement, available model metadata and any required shared components. Offer **Skip index** before unpacking the index. Keep retrieval off if skipped, missing or incompatible. Later, **My voices → Attach index** can read the original ZIP or a loose index. Report progress and support cancellation without disturbing a call.
 4. **Try privately.** Run a short compatibility and latency check, then offer headphone-only preview. Start pitch shift at zero semitones. Let the user adjust pitch and, when an index is attached, retrieval strength. Show a clear warning if the PC cannot keep up. Import never enables Send or changes the active voice by itself.

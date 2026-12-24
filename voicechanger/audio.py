@@ -10,11 +10,14 @@ import numpy as np
 import sounddevice as sd
 
 from .effects import Tone
+from .quality import Gain, limit_mix, playback_delay
 from .runtime import BLOCKS, MS
 
 RATE = 48000
 TICK = 480
 TICKETS = itertools.count(1)
+# Use perf_counter throughout. On Windows Python 3.12 the monotonic clock
+# advances in ~15.6 ms steps, longer than a 10 ms WASAPI callback.
 
 
 def devices():
@@ -99,7 +102,8 @@ class Live:
         self.times = deque(maxlen=100)
         self.misses = 0
         self.inbox = queue.Queue(maxsize=self.ticks + 3)
-        self.outbox = deque(maxlen=self.ticks * 2 + 3)
+        self.outbox = deque(maxlen=self.ticks * 2 + 4)
+        self.recovery = 0.0
         self.streams = []
         self.active = False
         self.muted = False
@@ -117,7 +121,8 @@ class Live:
             self.runtime = runtime
             self.ticks = _ticks(runtime)
             self.inbox = queue.Queue(maxsize=self.ticks + 3)
-            self.outbox = deque(maxlen=self.ticks * 2 + 3)
+            self.outbox = deque(maxlen=self.ticks * 2 + 4)
+            self.recovery = 0.0
             self.times.clear()
             self.flush()
 
@@ -149,7 +154,7 @@ class Live:
                 )
             self.thread = threading.Thread(target=self._process, daemon=True)
             self.thread.start()
-            self.last_input = self.last_output = time.monotonic()
+            self.last_input = self.last_output = time.perf_counter()
             for stream in self.streams:
                 stream.start()
         except Exception:
@@ -157,7 +162,7 @@ class Live:
             raise
 
     def capture(self, data, frames, timing, status):
-        self.last_input = time.monotonic()
+        self.last_input = time.perf_counter()
         ticket = self.ticket
         if not self.active or self.muted:
             return
@@ -186,6 +191,7 @@ class Live:
                     last = ticket
                     gate = _Gate()
                     tone = Tone()
+                    level = Gain()
                 with self._swap:
                     if not self.active or ticket != self.ticket or self.muted:
                         continue
@@ -207,8 +213,8 @@ class Live:
                     parts.clear()
                 if not self.active or self.muted or ticket != self.ticket:
                     continue
-                self.times.append(1000 * (time.perf_counter() - t))
-                if time.monotonic() - when > 0.175:
+                elapsed = 1000 * (time.perf_counter() - t)
+                if time.perf_counter() - when > 0.175:
                     self.misses += 1
                     self.flush()
                     continue
@@ -219,16 +225,27 @@ class Live:
                 self.quiet = not np.any(converted)
                 if self.quiet and ticks > 1:
                     continue
+                self.times.append(elapsed)
                 converted = tone.process(converted, self.brightness)
-                converted = np.clip(converted * self.gain, -0.96, 0.96)
-                while len(outbox) > max(2, ticks):
+                converted = level.apply(converted, self.gain)
+                # Include the priming reserve when bounding the queue. Otherwise
+                # a fast follow-up block can cut the end of the preceding word.
+                while len(outbox) > ticks + 3:
                     try:
                         outbox.popleft()
                     except IndexError:
                         break
                     self.misses += 1
                 if not self.primed and not outbox:
-                    self.begin = time.monotonic() + (0.005 if ticks == 1 else 0.015)
+                    history = (
+                        list(self.times)[-48:]
+                        if len(self.times) >= 8
+                        else getattr(runtime, "timings", ())
+                    )
+                    now = time.perf_counter()
+                    self.begin = now + playback_delay(
+                        ticks, history, 1000 * (now - when), self.recovery
+                    )
                 for i in range(0, len(converted), TICK):
                     outbox.append((ticket, converted[i : i + TICK]))
         except Exception as exc:
@@ -248,6 +265,8 @@ class Live:
         except IndexError:
             if not self.quiet:
                 self.misses += 1
+                if self.ticks > 1:
+                    self.recovery = min(0.012, self.recovery + 0.004)
             self.primed = False
             return
         if ticket == self.ticket and not self.muted and self.active:
@@ -266,7 +285,7 @@ class Live:
                 return
             if mix.shape != (frames,) or not np.isfinite(mix).all():
                 raise ValueError("Invalid output mix")
-            out[:] = np.clip(mix, -0.98, 0.98)[:, None]
+            out[:] = limit_mix(mix)[:, None]
         except Exception as exc:
             out.fill(0)
             self.error = str(exc) or "Mixer failure"
@@ -274,7 +293,7 @@ class Live:
             self.flush()
 
     def play(self, out, frames, timing, status):
-        self.last_output = time.monotonic()
+        self.last_output = time.perf_counter()
         voice = self._voice()
         if self.sending and self.hear_self and voice is not None:
             self._monitor.append(voice)
@@ -306,7 +325,7 @@ class Live:
         self.flush()
 
     def healthy(self):
-        if time.monotonic() - min(self.last_input, self.last_output) > 1.5 or not all(
+        if time.perf_counter() - min(self.last_input, self.last_output) > 1.5 or not all(
             s.active for s in self.streams
         ):
             self.error = self.error or "Audio device disconnected. Choose the route again."

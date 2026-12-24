@@ -104,14 +104,14 @@ class VoiceTile(QPushButton):
         self.key, self.name, self.binding, self.selected, self.star = key, name, binding, selected, star
         self.image = QPixmap(str(art)) if art.is_file() else QPixmap()
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.setMinimumSize(117, 88)
+        self.setMinimumSize(108, 100)
         self.setAccessibleName(name)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(f"{name}   {binding}\nRight-click for artwork and shortcuts")
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
     def sizeHint(self):
-        return QSize(160, 104)
+        return QSize(145, 123)
 
     def mousePressEvent(self, evt):
         if (
@@ -135,15 +135,18 @@ class VoiceTile(QPushButton):
             0, QColor("#393353" if self.selected else "#2c3040" if self.underMouse() else "#222633")
         )
         fill.setColorAt(1, QColor("#292641" if self.selected else "#1b1e28"))
-        border = QColor("#b7a0ff" if self.selected else "#565c73" if self.underMouse() else "#303543")
+        border = QColor(
+            "#b7a0ff"
+            if self.selected
+            else "#77699d"
+            if self.underMouse() or self.hasFocus()
+            else "#303543"
+        )
         p.setBrush(fill)
         p.setPen(QPen(border, 2 if self.selected else 1))
         p.drawRoundedRect(rect, 12, 12)
         p.save()
-        compact = h < 98
-        p.translate(w / 2, h / 2 - 16)
-        if compact:
-            p.scale(0.8, 0.8)
+        p.translate(w / 2, h / 2 - (18 if self.binding else 12))
         p.translate(-20, -20)
         if self.image.isNull():
             glyph(p, self.key, col)
@@ -160,7 +163,8 @@ class VoiceTile(QPushButton):
             points.append(QPointF(w - 18 + r * sin(i * pi / 5), 18 - r * cos(i * pi / 5)))
         p.setBrush(QColor("#f9d380") if self.star else Qt.BrushStyle.NoBrush)
         p.setPen(QPen(QColor("#f9d380" if self.star else "#676e87"), 1.2))
-        p.drawPolygon(QPolygonF(points))
+        if self.star or self.underMouse() or self.hasFocus():
+            p.drawPolygon(QPolygonF(points))
         font = p.font()
         font.setPixelSize(14)
         font.setBold(True)
@@ -168,7 +172,7 @@ class VoiceTile(QPushButton):
         p.setPen(QColor("#f5f5fd"))
         p.drawText(
             5,
-            h // 2 + (2 if compact else 9),
+            h // 2 + (7 if self.binding else 14),
             w - 10,
             22,
             Qt.AlignmentFlag.AlignCenter,
@@ -180,21 +184,17 @@ class VoiceTile(QPushButton):
         p.setPen(QColor("#acb1c7"))
         p.drawText(
             4,
-            h // 2 + (21 if compact else 29),
+            h // 2 + 28,
             w - 8,
             15,
             Qt.AlignmentFlag.AlignCenter,
-            self.binding
-            or (
-                "AI voice"
-                if self.key not in COLORS
-                else "Effect"
-                if self.key != "natural"
-                else "Microphone"
-            ),
+            p.fontMetrics().elidedText(self.binding, Qt.TextElideMode.ElideRight, w - 10),
         )
         if self.selected:
             p.setBrush(QColor("#b7a0ff"))
             p.setPen(Qt.PenStyle.NoPen)
-            p.drawEllipse(13, 13, 9, 9)
+            p.drawEllipse(11, 11, 16, 16)
+            p.setPen(QPen(QColor("#272038"), 1.6))
+            p.drawLine(15, 19, 18, 22)
+            p.drawLine(18, 22, 23, 16)
         p.end()

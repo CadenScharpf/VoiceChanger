@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from .audio import RATE, TICK, TICKETS, _Gate, _ticks, devices, stream_options
 from .effects import Tone
+from .quality import limit_mix
 
 LENGTH = 4 * RATE
 
@@ -107,8 +108,7 @@ def _convert(dry, runtime, options, cancelled):
         raise InterruptedError("Cancelled")
     recommendation, message = _levels(dry, wet)
     wet *= options.get("gain", 100) / 100
-    np.clip(wet, -0.96, 0.96, out=wet)
-    return wet, recommendation, message
+    return limit_mix(wet), recommendation, message
 
 
 def _label(text, style="sub"):
@@ -141,8 +141,7 @@ class Checkup(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 22)
         layout.setSpacing(13)
-        layout.addWidget(_label("PRIVATE AUDIO CHECK", "section"))
-        layout.addWidget(_label("Check your voice", "head"))
+        layout.addWidget(_label("Private mic check", "head"))
         layout.addWidget(
             _label("Stay quiet for the first second. Then speak normally for three seconds.")
         )
@@ -161,18 +160,16 @@ class Checkup(QDialog):
         body.addWidget(self.record)
         row = QHBoxLayout()
         self.original = self._button("Play original", lambda: self._replay(False))
-        self.changed = self._button("Play changed", lambda: self._replay(True))
+        self.changed = self._button("Play my preset", lambda: self._replay(True))
         row.addWidget(self.original)
         row.addWidget(self.changed)
         body.addLayout(row)
-        self.note = _label(
-            "Playback uses your current settings. Apply suggested levels only if they fit."
-        )
+        self.note = _label("")
         body.addWidget(self.note)
         layout.addWidget(card)
         self.route = _label("")
         layout.addWidget(self.route)
-        layout.addWidget(_label("Headphones only. Nothing is sent to Discord or saved to a file."))
+        layout.addWidget(_label("Headphones only. Closing this window discards the recording."))
         footer = QHBoxLayout()
         footer.addWidget(self._button("Close", self.reject))
         footer.addStretch()
@@ -181,7 +178,10 @@ class Checkup(QDialog):
         layout.addLayout(footer)
         try:
             self.pair = _physical_pair(mic, headphones)
-            self.route.setText(f"From  {self.pair[0]}\nTo  {self.pair[1]}")
+            self.route.setToolTip(f"From  {self.pair[0]}\nTo  {self.pair[1]}")
+            self.route.setText(
+                f"Mic    {self.pair[0].split(' (')[0]}\nOutput    {self.pair[1].split(' (')[0]}"
+            )
         except Exception as exc:
             self.status.setText(str(exc))
         self._controls()
@@ -197,7 +197,14 @@ class Checkup(QDialog):
 
     def _controls(self):
         self.record.setEnabled(self.pair is not None and self.runtime is not None)
-        self.record.setText("Stop" if self.phase else "Record 4 seconds")
+        self.record.setText(
+            "Stop" if self.phase else "Record again" if self.wet is not None else "Record 4 seconds"
+        )
+        self.original.setVisible(self.wet is not None)
+        self.changed.setVisible(self.wet is not None)
+        self.progress.setVisible(bool(self.phase))
+        self.note.setVisible(bool(self.note.text()) and (bool(self.phase) or self.wet is not None))
+        self.apply.setVisible(bool(self._suggested))
         self.original.setEnabled(not self.phase and self.dry is not None)
         self.changed.setEnabled(not self.phase and self.wet is not None)
         self.apply.setEnabled(not self.phase and bool(self._suggested))
@@ -288,9 +295,7 @@ class Checkup(QDialog):
                     raise ValueError("Invalid microphone input.")
                 self.phase = "processing"
                 self.status.setText("Processing on this PC…")
-                self.note.setText(
-                    "You can compare the original and changed voice when processing finishes."
-                )
+                self.note.setText("Preparing the two clips for comparison…")
                 self.cancelled.clear()
                 self.future = self.executor.submit(
                     _convert, self.dry, self.runtime, self.options, self.cancelled

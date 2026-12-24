@@ -107,11 +107,20 @@ class Tile(QAbstractButton):
 
     def refresh(self):
         pad = self.page.board.pads[self.index]
+        self.more.setVisible(pad.loaded or self.underMouse() or self.hasFocus())
         key = self.page.keys.get(self.index, "")
         text = pad.name if pad.loaded else "Add clip"
         self.setAccessibleName(f"Pad {self.index + 1}, {text}, {key}")
         self.setToolTip(f"{text}  {key}\nUse ••• to preview privately or edit.")
         self.update()
+
+    def enterEvent(self, event):
+        self.more.show()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.more.setVisible(self.page.board.pads[self.index].loaded or self.hasFocus())
 
     def paintEvent(self, event):
         pad = self.page.board.pads[self.index]
@@ -149,13 +158,22 @@ class Tile(QAbstractButton):
         key = self.page.keys.get(self.index, "")
         if key:
             text(QRect(38, 6, w - 80, 21), key, "#b6bbcf", 11)
-        name = "Importing…" if busy else pad.name if pad.loaded else "+   Add clip"
+        name = (
+            "Importing…"
+            if busy
+            else pad.name
+            if pad.loaded
+            else "Add clip"
+            if self.underMouse()
+            else "+"
+        )
         text(
             QRect(13, h // 2 - 12, w - 24, 23),
             name,
-            "#f0effa" if pad.loaded else "#aab0c5",
-            15,
-            True,
+            "#f0effa" if pad.loaded else "#9ea4bc" if self.underMouse() else "#70778e",
+            22 if name == "+" else 15,
+            pad.loaded,
+            Qt.AlignmentFlag.AlignLeft if pad.loaded else Qt.AlignmentFlag.AlignHCenter,
         )
         if pad.loaded:
             detail = f"{pad.end - pad.start:.2f} s" + ("    Loop" if pad.loop else "")
@@ -165,9 +183,7 @@ class Tile(QAbstractButton):
             if active:
                 p.drawRoundedRect(QRectF(12, h - 7, max(3, (w - 24) * self.progress), 3), 1.5, 1.5)
                 for j, height in enumerate((7, 13, 9, 5)):
-                    p.drawRoundedRect(
-                        QRectF(w - 29 + j * 4, h - 21 - height / 2, 2.5, height), 1, 1
-                    )
+                    p.drawRoundedRect(QRectF(w - 29 + j * 4, h - 21 - height / 2, 2.5, height), 1, 1)
             else:
                 from PySide6.QtCore import QPointF
 
@@ -227,10 +243,7 @@ class BoardPage(QWidget):
         for i, tile in enumerate(self.tiles):
             grid.addWidget(tile, i // 4, i % 4)
         stack.addLayout(grid, 1)
-        self.note = _label(
-            board.warning
-            or "Drop WAV, MP3 or OGG files. Use ••• to preview, edit or set shortcuts."
-        )
+        self.note = _label(board.warning or "Drop a WAV, MP3 or OGG onto any pad.")
         self.note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         footer = QHBoxLayout()
         footer.addWidget(self.note, 1)

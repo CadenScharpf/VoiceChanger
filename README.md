@@ -24,8 +24,8 @@ This repository contains the source, starter sounds and [installer build instruc
 1. Launch **VoiceChanger**. A fresh install starts with Robot selected and the microphone off.
 2. Open **Settings** and check the physical microphone and headphones. Keep desktop playback on the headphones. In Discord’s **Voice & Video** settings use **CABLE Output (VB-Audio Virtual Cable)** as input and the headset as output.
 3. Open **Voices** and select a card. **Mic check** starts a four-second test when you press Record. Leave one second of room tone, then speak normally. Compare original and changed audio privately. Apply the suggested gate and gain if useful. The sample is kept in memory and discarded when you close the check.
-4. Try **Preview in headphones**. For an imported voice, start at pitch 0 and index blend 0%. If your speaking register is low, compare +5 and +9 semitones. Raise the blend in small steps to hear what the retrieval index adds. Tune brightness and gain to taste.
-5. **Send to Discord** ends private preview and sends the processed mix into CABLE Input. Any app listening to the cable can receive it. Leave **Hear myself** off during Discord Mic Test to avoid hearing two copies. Click Send again or **Stop all** to end transmission. The app never joins a call.
+4. Select **Preview** to hear yourself in headphones. Adjust pitch and volume, then open **Fine-tune** for brightness, noise gate and effect or index blend. For an imported voice, start at pitch 0 and index blend 0%. If your speaking register is low, compare +5 and +9 semitones. Raise the blend in small steps to hear what the retrieval index adds. Tune brightness and gain to taste.
+5. **Send to Discord** ends private preview and sends the processed mix into CABLE Input. Any app listening to the cable can receive it. Leave **Hear myself** off during Discord Mic Test to avoid hearing two copies. Click **Stop sending** or press **Esc** to end transmission. The app never joins a call.
 6. Before using a call, ask a friend to listen for clear words, unwanted pauses or echo and the delay between speakers. Try Radio, switch to the local AI voice, and trigger one pad while speaking. They should hear your voice and the clip once each. End Discord Mic Test before the call.
 
 **Clicking a voice while sending changes what listeners hear.** Natural passes your own voice. An effect mix of 0% also passes your original voice. To audition privately, leave Send first. Stopping VoiceChanger leaves Discord on the virtual cable. Select your physical microphone in Discord to speak without this app.
@@ -51,13 +51,13 @@ This repository contains the source, starter sounds and [installer build instruc
 
 ## Voices and performance
 
-Star a voice to save it in Favorites. Use the dropdown for Recent, AI voices or Effects. Right-click a card for artwork and shortcuts. **Custom → Edit effect** builds a chain of up to four stages. A saved preset keeps its own settings.
+Star a voice to save it in Favorites. Use the dropdown for Recent, AI voices or Effects. Right-click a card for artwork and shortcuts. **Custom → Edit chain** builds a chain of up to four stages. A saved preset keeps its own settings.
 
-**Import voice** accepts an exported, pitch-guided RVC v2 model in a ZIP or a .pth file and optional matching .index. With a loose index, select both files together. The menu for an imported voice supports rename, attaching an index as a new variant, and removing the local copy. **Find downloads** lists recent ZIP and PTH candidates in Downloads. You must review each file before import.
+**Add voice → Import voice from file** accepts an exported, pitch-guided RVC v2 model in a ZIP or a .pth file and optional matching .index. With a loose index, select both files together. The menu for an imported voice supports rename, attaching an index as a new variant, and removing the local copy. **Add voice → Find in Downloads** lists recent ZIP and PTH candidates in Downloads. You must review each file before import.
 
-**Download voice** offers an optional 55 MB [English VCTK p231 model](https://huggingface.co/Nekochu/RVC-VCTK_Voice-sample). The app checks the file’s size and SHA-256 before importing. Use trusted models and clips you have permission to use. Model availability alone does not establish speaker consent.
+**Add voice → Download English demo** offers an optional 55 MB [English VCTK p231 model](https://huggingface.co/Nekochu/RVC-VCTK_Voice-sample). The app checks the file’s size and SHA-256 before importing. Use trusted models and clips you have permission to use. Model availability alone does not establish speaker consent.
 
-Use **Settings → AI buffer** while stopped. Start at 80 ms. Try 60 ms for a quicker response or 120 ms if a game causes dropouts. **Auto-tune** tries the smallest buffer first and keeps the first that finishes six warmup blocks with 15% headroom, or uses 120 ms if none passes. The displayed time measures model processing. The microphone, buffering, virtual cable and Discord add further delay.
+Use **Settings → AI buffer** while stopped. Start at 80 ms. Try 60 ms for a quicker response or 120 ms if a game causes dropouts. **Auto-tune** tries the smallest buffer first and keeps the first that finishes six warmup blocks with 15% headroom, or uses 120 ms if none passes. Settings shows model processing times and live dropouts. The microphone, buffering, virtual cable and Discord add further delay.
 
 If a device disconnects, the app stops sending. Reconnect it, check the device names, then deliberately start preview or Send again. Use **Rescan** if necessary. When a worker exits, select the voice again to reload it.
 
@@ -86,7 +86,7 @@ After preparing a local AI voice and setting up VB-CABLE, run the integration ch
 .\.venv\Scripts\python.exe -m tests.latency --ms 80
 ```
 
-The UI test expects a prepared voice and cable endpoints. The latency test runs alternating active and silent blocks through the worker in memory. It excludes Windows devices and Discord. To check the actual cable with a numeric fixture, close chat and recording apps, stop all routing, and run `.\.venv\Scripts\python.exe -m tests.route`. It reads only the virtual recording endpoint. It does not use the physical mic or speakers.
+The UI test expects a prepared voice and cable endpoints. The latency test runs alternating active and silent blocks through the worker in memory. Use `--trials 16 --blocks 192` to report median and 95th-percentile time to first output across 16 restarts. It excludes Windows devices and Discord. To check the actual cable with a numeric fixture, close chat and recording apps, stop all routing, and run `.\.venv\Scripts\python.exe -m tests.route`. It reads only the virtual recording endpoint. It does not use the physical mic or speakers.
 
 ## Scope and dependencies
 

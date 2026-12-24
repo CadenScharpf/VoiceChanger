@@ -273,3 +273,49 @@ class Controls(unittest.TestCase):
         self.assertEqual(builder.call_args_list[0].kwargs["strength"], 0.2)
         slow.close.assert_called_once()
         steady.close.assert_not_called()
+
+    def test_idle_controls_only_show_the_essentials(self):
+        w = self.window()
+        self.assertTrue(w.preview.isVisible() and w.send.isVisible())
+        self.assertFalse(w.mute.isVisible() or w.hear.isVisible() or w.meter_strip.isVisible())
+        self.assertEqual(
+            {key for key, group in w.groups.items() if group.isVisible()}, {"gain", "pitch"}
+        )
+        self.assertTrue(w.check.isEnabled())
+        self.assertEqual(len(w.import_menu.actions()), 4)
+        self.assertTrue(w.import_menu.actions()[2].isSeparator())
+
+    def test_tuning_does_not_change_the_route_or_lose_settings(self):
+        w = self.window()
+        w.choose("radio")
+        w.preview.click()
+        preview = w.live
+        w.fine.click()
+        self.assertEqual(
+            {key for key, group in w.groups.items() if group.isVisible()},
+            {"brightness", "gate_db", "mix"},
+        )
+        self.assertTrue(w.extra.isVisible())
+        w.controls["brightness"][0].setValue(25)
+        w.fine.click()
+        self.assertFalse(w.groups["brightness"].isVisible())
+        self.assertEqual(preview.brightness, 0.25)
+        self.assertIs(w.live, preview)
+        self.assertFalse(w.send.isChecked())
+        self.assertTrue(w.mute.isVisible() and w.meter_strip.isVisible())
+        self.assertFalse(w.hear.isVisible())
+        w.send.click()
+        self.assertTrue(w.hear.isVisible())
+        w.disarm()
+        self.assertFalse(w.hear.isVisible() or w.meter_strip.isVisible())
+        self.assertEqual(w.values()["brightness"], 25)
+
+    def test_no_index_hides_blend_and_missing_device_has_a_hint(self):
+        self.devices.return_value = ({"Mic": 5}, {"Headset": 6}, {})
+        w = self.window()
+        w.fine.click()
+        self.assertFalse(w.groups["strength"].isVisible())
+        self.assertIn("VB-CABLE", w.status.text())
+        w.mic.setCurrentIndex(-1)
+        self.assertIn("microphone", w.status.text())
+        self.assertFalse(w.preview.isEnabled() or w.send.isEnabled())

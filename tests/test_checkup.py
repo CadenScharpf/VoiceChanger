@@ -112,7 +112,9 @@ class Dialog(unittest.TestCase):
         dlg = self.dialog()
         self.sd.InputStream.assert_not_called()
         self.assertFalse(dlg.original.isEnabled() or dlg.changed.isEnabled())
+        self.assertTrue(dlg.original.isHidden() and dlg.changed.isHidden() and dlg.apply.isHidden())
         self.record(dlg)
+        self.assertFalse(dlg.original.isHidden() or dlg.changed.isHidden() or dlg.apply.isHidden())
         for button, expected in [(dlg.original, dlg.dry), (dlg.changed, dlg.wet)]:
             button.click()
             kwargs = self.sd.OutputStream.call_args.kwargs

@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import hashlib
-from PySide6.QtCore import Qt, QTimer, QRectF, QFileSystemWatcher, QStandardPaths, QEvent
+from PySide6.QtCore import Qt, QSize, QTimer, QRectF, QFileSystemWatcher, QStandardPaths, QEvent
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QStackedWidget,
@@ -27,6 +27,8 @@ from .board_ui import BoardPage
 from .effects import EFFECTS, EffectRuntime
 from .desktop import BindDialog, WindowsHooks, DEFAULT_KEYS, login, install_tray, parse_key
 from .tiles import VoiceTile
+from .icons import symbol
+from .quality import limit_mix
 from .audio import stream_options
 
 from PySide6.QtGui import QColor, QPainter, QPen, QLinearGradient, QPixmap, QIcon, QShortcut
@@ -66,13 +68,11 @@ QLabel {background:transparent;}
 QLabel#brand {font-size:20px; font-weight:700;}
 QLabel#sub {color:#a1a6b9; font-size:13px;}
 QLabel#section {color:#bcbfd0; font-size:12px; font-weight:600; letter-spacing:1px;}
-QLabel#head {font-size:24px; font-weight:700;}
 QLabel#number {color:#d8caff; font-weight:600;}
-QLabel#status {font-size:13px; font-weight:600; padding:5px 12px; border-radius:12px;}
 QFrame#card {background-color:#1b1e27; border:1px solid #2b2e39; border-radius:15px;}
 QComboBox, QLineEdit, QPushButton, QDialogButtonBox QPushButton {
  background:#282c38; border:1px solid #383c49; padding:8px 14px; border-radius:8px; font-weight:600; min-height:20px;}
-QComboBox {font-weight:400; padding-right:22px;}
+QComboBox {font-weight:400; padding-right:22px; background:#1c202a;}
 QComboBox:hover, QPushButton:hover {background:#373b4c; border-color:#52586e;}
 QComboBox::drop-down {width:24px; border:0px;}
 QComboBox QAbstractItemView,QMenu {background:#222633; color:#fff; selection-background-color:#514582; padding:6px; border:1px solid #44475b;}
@@ -82,7 +82,6 @@ QPushButton:pressed {background:#474158;}
 QPushButton#primary {background:#b7a0ff; color:#141124; border:0; padding:12px;}
 QPushButton#primary:hover {background:#cfbcff;}
 QPushButton#primary:checked {background:#6ce3cb;}
-QPushButton#preview {padding:11px;}
 QPushButton#preview:checked {background:#554388;}
 QPushButton#stop {color:#ff9aa8; background:#38222c; border-color:#553340;}
 QPushButton#stop:hover, QPushButton#mute:checked {background:#703246;}
@@ -94,9 +93,6 @@ QSlider::handle:horizontal {background:#ede6ff;width:14px;margin:-5px 0;border-r
 QSlider::handle:horizontal:disabled {background:#555866;}
 QProgressBar {background:#333644;border:0;border-radius:3px;max-height:6px;min-height:6px;}
 QProgressBar::chunk {background:#6ce3cb;border-radius:3px;}
-QPushButton#nav {border:0; color:#a9afc2; background:transparent; padding:9px 15px; border-radius:9px;}
-QPushButton#nav:hover {color:white; background:#232633;}
-QPushButton#nav:checked {color:#d4c6ff; background:#332c4b;}
 QPushButton#small {font-size:13px;padding:5px 9px;}
 QPushButton#small:checked {background:#443862; border-color:#8972ca;}
 QScrollArea, QScrollArea > QWidget > QWidget {background:transparent; border:0px;}
@@ -109,6 +105,23 @@ QListWidget::item {padding:6px;}
 QCheckBox {spacing:8px;}
 QCheckBox::indicator {width:14px; height:14px; border:1px solid #787e97; border-radius:4px; background:#292c3b;}
 QCheckBox::indicator:checked {background:#b7a0ff; border:3px solid #584889;width:10px;height:10px;}
+QFrame#segments {background:#1a1d27;border:1px solid #252939;border-radius:13px;}
+QFrame#inspector, QFrame#footer {background:#1a1d26;border:1px solid #2b2f3d;border-radius:17px;}
+QPushButton#nav {background:transparent;color:#b0b6c9;border:0;padding:8px 16px; border-radius:9px;}
+QPushButton#nav:checked {background:#353046;color:#e3d9ff;}
+QPushButton#tool {border:0;background:transparent;color:#adb3c5;padding:7px 10px;font-size:13px;}
+QPushButton#tool:checked, QPushButton#tool:hover, QPushButton#link:hover, QPushButton#nav:hover {background:#272a38;color:#f4f5ff;}
+QLineEdit {background:#1b1e28;border-color:#303443;font-weight:400;}
+QPushButton#add {background:#322b49;border-color:#4a4067;color:#d3c4ff;}
+QPushButton#add:hover {background:#433859;}
+QPushButton#link {color:#c7b5ff; border:0;background:transparent;font-size:13px;padding:4px;}
+QPushButton#preview, QPushButton#primary, QPushButton#check, QPushButton#stop, QPushButton#mute {padding:11px 16px;border-radius:11px;}
+QPushButton#check {background:#262b38;border-color:#353b4c;}
+QPushButton#check:hover {background:#303747;}
+QPushButton#primary:disabled,QPushButton#check:disabled,QPushButton#add:disabled {color:#7e8496;background:#242734;}
+QLabel#status {font-size:14px;font-weight:600;padding:0;}
+QLabel#head {font-size:25px; font-weight:650;}
+QPushButton:focus, QLineEdit:focus, QComboBox:focus {border-color:#9482d8;}
 QToolTip {background:#262b36; color:#fafafa; border:1px solid #3c4151;}
 """
 
@@ -174,9 +187,9 @@ class Banner(QWidget):
         stack = QVBoxLayout(self)
         stack.setContentsMargins(16, 12, 16, 12)
         stack.setSpacing(1)
-        self.tag = label("LOCAL VOICE", "section")
+        self.tag = label("SELECTED VOICE", "section")
         self.name = label("Choose a voice", "head")
-        self.info = label("Drop an RVC ZIP here or use Import voice.", "sub")
+        self.info = label("Choose a voice on the left.", "sub")
         for w in (self.tag, self.name, self.info):
             stack.addWidget(w)
 
@@ -209,7 +222,7 @@ TUNING = (
     ("pitch", "Pitch", -12, 12, 0),
     ("brightness", "Brightness", -100, 100, 0),
     ("gate_db", "Noise gate", -90, -15, -60),
-    ("gain", "Voice level", 0, 200, 100),
+    ("gain", "Volume", 0, 200, 100),
     ("strength", "Index blend", 0, 100, 0),
     ("mix", "Effect mix", 0, 100, 100),
 )
@@ -269,8 +282,8 @@ class Main(QMainWindow):
         super().__init__()
         self.setWindowTitle("VoiceChanger")
         self.setWindowIcon(icon())
-        self.resize(1050, 764)
-        self.setMinimumSize(906, 650)
+        self.resize(1080, 664)
+        self.setMinimumSize(916, 615)
         self.setAcceptDrops(True)
         self.runtime = self.cached = self.live = self.pending = self.job = None
         self.key = self.idle = self.tray = self.hooks = None
@@ -313,22 +326,42 @@ class Main(QMainWindow):
         base, stack = page()
         base.setObjectName("base")
         self.setCentralWidget(base)
-        stack.setContentsMargins(22, 16, 22, 16)
-        stack.setSpacing(14)
+        stack.setContentsMargins(24, 18, 24, 18)
+        stack.setSpacing(20)
         badge = label("")
         badge.setPixmap(icon().pixmap(32, 32))
         self.state = label("Idle", "status")
         self.pages = QStackedWidget()
         self.tabs = QButtonGroup(self)
         top = row(badge, label("VoiceChanger", "brand"), None)
-        for i, name in enumerate(("Voices", "Soundboard", "Shortcuts", "Settings")):
-            btn = button(name, lambda checked=False, i=i: self.navigate(i), "nav")
+        segmented = QFrame()
+        segmented.setObjectName("segments")
+        nav = QHBoxLayout(segmented)
+        nav.setSpacing(2)
+        nav.setContentsMargins(4, 4, 4, 4)
+        top.addWidget(segmented)
+        top.addStretch()
+        for i, (name, shape) in enumerate(
+            (
+                ("Voices", "voice"),
+                ("Soundboard", "board"),
+                ("Shortcuts", "keyboard"),
+                ("Settings", "settings"),
+            )
+        ):
+            btn = button(name, lambda checked=False, i=i: self.navigate(i), "nav" if i < 2 else "tool")
+            btn.setIcon(symbol(shape))
+            btn.setIconSize(QSize(18, 18))
+            btn.setAccessibleName(name)
+            btn.setToolTip(name)
             btn.setCheckable(True)
             btn.setChecked(i == 0)
             self.tabs.addButton(btn, i)
-            top.addWidget(btn)
-        top.addStretch()
-        top.addWidget(self.state)
+            if i < 2:
+                btn.setMinimumWidth(112)
+                nav.addWidget(btn)
+            else:
+                top.addWidget(btn)
         stack.addLayout(top)
         self.pages.addWidget(self.voices_page())
         self.board_page = BoardPage(
@@ -349,46 +382,63 @@ class Main(QMainWindow):
         self.pages.addWidget(self.settings_page())
         stack.addWidget(self.pages, 1)
         footer, bar = card()
-        bar.setContentsMargins(16, 11, 16, 13)
-        bar.setSpacing(8)
+        footer.setObjectName("footer")
+        bar.setContentsMargins(16, 13, 16, 13)
+        bar.setSpacing(7)
         self.current = label("Choose a voice", "number")
         self.status = label("", "sub")
         self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.status.setMinimumHeight(21)
+        self.status.setMinimumHeight(18)
         self.cancel_btn = button("Cancel", self.cancel.set, "small")
         self.cancel_btn.hide()
         self.clip_stop = button("Stop clips", self.stop_clips, "small")
         self.clip_stop.hide()
         self.hear = QCheckBox("Hear myself")
         self.hear.setChecked(self.pref.get("hear_self", False))
-        self.hear.setToolTip(
-            "Also play my voice in headphones during Send. Use headphones to prevent feedback."
-        )
+        self.hear.setToolTip("Also play my voice in headphones while sending.")
         self.hear.toggled.connect(self.monitor_change)
-        line = row(self.current, 8, self.status, self.cancel_btn, self.clip_stop, self.hear)
-        line.setStretch(2, 1)
+        self.preview = button("Preview", lambda: self.arm(False), "preview")
+        self.preview.setIcon(symbol("headphones"))
+        self.send = button("Send to Discord", lambda: self.arm(True), "primary")
+        self.send.setIcon(symbol("send", "#171228"))
+        self.mute = button("Mute mic", self.toggle_mute, "mute")
+        self.mute.setToolTip("Mute only your voice. Clips can still play.")
+        self.stop = button("Stop all", self.disarm, "stop")
+        self.stop.setToolTip("Stop microphone and soundboard (Esc)")
+        for item in (self.preview, self.send, self.mute):
+            item.setCheckable(True)
+            item.setIconSize(QSize(18, 18))
+        self.preview.setMinimumWidth(124)
+        self.send.setMinimumWidth(178)
+        left, col = page()
+        col.setSpacing(3)
+        col.addLayout(row(self.state, self.current, None))
+        col.addWidget(self.status)
+        line = row(
+            left,
+            self.cancel_btn,
+            self.clip_stop,
+            self.hear,
+            self.mute,
+            self.preview,
+            self.send,
+            self.stop,
+        )
+        line.setStretch(0, 1)
         bar.addLayout(line)
+        self.meter_strip, sub = page()
         self.meters = []
         bars = QHBoxLayout()
-        bars.setSpacing(22)
-        for text in ("MIC IN", "MIX OUT"):
+        bars.setSpacing(24)
+        for text in ("Mic", "Output"):
             meter = QProgressBar()
             meter.setRange(0, 100)
             meter.setTextVisible(False)
+            meter.setAccessibleName(text)
             self.meters.append(meter)
-            bars.addLayout(row(label(text, "section"), meter), 1)
-        bar.addLayout(bars)
-        self.preview = button("Preview in headphones", lambda: self.arm(False), "preview")
-        self.send = button("Send to Discord", lambda: self.arm(True), "primary")
-        self.mute = button("Mute mic", self.toggle_mute, "mute")
-        self.mute.setToolTip("Mute the microphone only. Clips can still play.")
-        self.stop = button("Stop all    Esc", self.disarm, "stop")
-        for item in (self.preview, self.send, self.mute):
-            item.setCheckable(True)
-        bottom = row(self.preview, self.send, self.mute, self.stop)
-        bottom.setStretch(0, 2)
-        bottom.setStretch(1, 2)
-        bar.addLayout(bottom)
+            bars.addLayout(row(label(text, "sub"), meter), 1)
+        sub.addLayout(bars)
+        bar.addWidget(self.meter_strip)
         stack.addWidget(footer)
         self.shortcut = QShortcut("Esc", self)
         self.shortcut.activated.connect(self.disarm)
@@ -398,77 +448,133 @@ class Main(QMainWindow):
         self.tabs.button(i).setChecked(True)
         if i == 2:
             self.show_shortcuts()
+        self.sync()
 
     def voices_page(self):
         pane = QWidget()
         split = QHBoxLayout(pane)
-        split.setSpacing(15)
+        split.setSpacing(20)
         split.setContentsMargins(0, 0, 0, 0)
         left, v = page()
+        v.setSpacing(16)
         self.search = QLineEdit()
+        self.search.addAction(symbol("search", "#939bb0"), QLineEdit.ActionPosition.LeadingPosition)
         self.search.setPlaceholderText("Search voices")
+        self.search.setAccessibleName("Search voices")
         self.search.setClearButtonEnabled(True)
-        self.search.setMinimumWidth(90)
+        self.search.setMinimumWidth(100)
         self.search.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.search.textChanged.connect(self.draw_tiles)
         self.filter = DeviceBox()
         self.filter.addItems(["All voices", "Favorites", "Recent", "AI voices", "Effects"])
+        self.filter.setAccessibleName("Filter voices")
         self.filter.currentIndexChanged.connect(self.draw_tiles)
-        self.add = button("+   Import voice", self.pick)
-        v.addLayout(row(self.search, self.filter, self.add))
+        self.add = button("Add voice", self.add_menu, "add")
+        self.add.setIcon(symbol("plus", "#d6caff"))
+        self.add.setToolTip("Import a model, browse Downloads, or get the English demo")
+        self.import_menu = QMenu(self)
+        self.import_menu.addAction("Import voice from file…", self.pick)
+        self.inbox = self.import_menu.addAction("Find in Downloads…", self.find_downloads)
+        self.import_menu.addSeparator()
+        self.download = self.import_menu.addAction("Download English demo…", self.download_voice)
+        tools = row(self.search, self.filter, self.add)
+        tools.setStretch(0, 1)
+        v.addLayout(tools)
         self.tile_body = QWidget()
         self.grid = QGridLayout(self.tile_body)
-        self.grid.setContentsMargins(0, 0, 3, 0)
-        self.grid.setSpacing(10)
-        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.grid.setContentsMargins(0, 0, 2, 0)
+        self.grid.setSpacing(12)
         self.tile_area = scroll(self.tile_body)
         v.addWidget(self.tile_area, 1)
-        self.inbox = button("Find downloads", self.find_downloads, "small")
-        self.inbox.setToolTip(
-            "Review recently downloaded ZIP and PTH files. Nothing is imported automatically."
-        )
-        self.tally = label("", "sub")
-        self.download = button("Download voice", self.download_voice, "small")
-        v.addLayout(row(self.tally, None, self.download, self.inbox))
-        split.addWidget(left, 3)
-        right, rv = page()
-        right.setMinimumWidth(332)
-        right.setMaximumWidth(434)
+        split.addWidget(left, 1)
+        right, rv = card()
+        right.setObjectName("inspector")
+        right.setMinimumWidth(312)
+        right.setMaximumWidth(378)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.setSpacing(0)
         self.banner = Banner()
         for item in (self.banner.name, self.banner.info):
             item.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         rv.addWidget(self.banner)
-        tuning, tv = card()
-        tv.setContentsMargins(16, 12, 16, 13)
-        tv.setSpacing(5)
-        self.reset = button("Reset", self.reset_voice, "small")
-        self.manage = button("•••", lambda: self.menu(self.key), "small")
-        self.manage.setToolTip("Manage voice, artwork or shortcut")
+        body, tv = page()
+        tv.setContentsMargins(22, 16, 22, 19)
+        tv.setSpacing(13)
+        self.fine = button("Fine-tune", self.show_tuning, "link")
+        self.fine.setCheckable(True)
+        self.fine.setIcon(symbol("sliders", "#cabaff"))
+        self.reset = button("Reset", self.reset_voice, "link")
+        self.manage = button("•••", lambda: self.menu(self.key), "link")
+        self.manage.setAccessibleName("Voice options")
+        self.manage.setToolTip("Artwork, favorite, shortcuts and voice options")
         self.extra = button("Edit effect", self.edit_effect, "small")
-        tv.addLayout(row(label("TUNING", "section"), None, self.extra, self.reset, self.manage))
+        tv.addLayout(row(self.fine, None, self.reset, self.manage))
         self.groups = {}
+        self.dials, self.dial_layout = page()
+        self.dial_layout.setSpacing(10)
+        hints = {
+            "pitch": "Shift your voice up or down in semitones.",
+            "brightness": "Make the voice darker or brighter.",
+            "gate_db": "Mute background noise below this level. Move fully left to turn it off.",
+            "gain": "Set the volume of your voice independently of clips.",
+            "strength": "Blend the model’s retrieval index into the voice.",
+            "mix": "Lower for more of your natural voice. At 0% the effect is off.",
+        }
         for key, name, low, hi, value in TUNING:
             txt = label("", "number")
             slider = QSlider(Qt.Orientation.Horizontal)
             slider.setRange(low, hi)
             slider.setValue(value)
             slider.setAccessibleName(name)
+            slider.setToolTip(hints[key])
             self.controls[key] = (slider, txt)
             group, gv = page()
-            gv.setSpacing(0)
+            gv.setSpacing(3)
+            gv.addStretch()
             gv.addLayout(row(label(name), None, txt))
             gv.addWidget(slider)
+            gv.addStretch()
             slider.valueChanged.connect(self.adjust)
             slider.sliderReleased.connect(self.save)
-            tv.addWidget(group, 1)
+            self.dial_layout.addWidget(group, 1)
             self.groups[key] = group
-        self.groups["mix"].hide()
-        self.check = button("Mic check   ·   Record && compare", self.checkup, "small")
+        tv.addWidget(self.dials, 1)
+        tv.addWidget(self.extra)
+        self.check = button("Mic check", self.checkup, "check")
+        self.check.setIcon(symbol("mic"))
+        self.check.setToolTip(
+            "Record four seconds and compare your original and changed voice privately"
+        )
         tv.addWidget(self.check)
-        rv.addWidget(tuning, 1)
-        split.addWidget(right, 2)
+        rv.addWidget(body, 1)
+        split.addWidget(right)
+        self.show_tuning()
         self.adjust()
         return pane
+
+    def add_menu(self):
+        self.import_menu.popup(self.add.mapToGlobal(self.add.rect().bottomLeft()))
+
+    def show_tuning(self):
+        advanced = self.fine.isChecked()
+        self.fine.setText("Back to basics" if advanced else "Fine-tune")
+        self.fine.setIcon(symbol("back" if advanced else "sliders", "#cabaff"))
+        self.reset.setVisible(advanced)
+        ai = self.key in getattr(self, "paths", {})
+        visible = {"pitch", "gain"}
+        if advanced:
+            visible = {"brightness", "gate_db"}
+            if not ai and self.key != "natural":
+                visible.add("mix")
+            if ai and self.controls["strength"][0].isEnabled():
+                visible.add("strength")
+        for key, widget in self.groups.items():
+            widget.setVisible(key in visible)
+        self.extra.setVisible(
+            self.key == "custom"
+            or (advanced and self.key in ("radio", "robot", "echo", "demonic", "megaphone"))
+        )
+        self.extra.setText("Edit chain" if self.key == "custom" else "Edit effect")
 
     def settings_page(self):
         pane, layout = page()
@@ -516,6 +622,9 @@ class Main(QMainWindow):
             "sub",
         )
         rv.addWidget(self.hint)
+        self.diagnostics = label("", "sub")
+        self.diagnostics.setWordWrap(True)
+        rv.addWidget(self.diagnostics)
         layout.addWidget(route)
         settings, sv = card()
         sv.addWidget(label("DESKTOP", "section"))
@@ -579,7 +688,10 @@ class Main(QMainWindow):
             items = list(EFFECTS)
         query = self.search.text().lower().strip()
         items = [k for k in items if query in self.names[k].lower()]
-        self.tally.setText(f"{len(items)} voice{'s' if len(items) != 1 else ''}    ·    ★  Favorite")
+        columns = 4
+        rows = (len(items) + columns - 1) // columns
+        self.tile_body.setMinimumHeight(max(0, rows * 112 - 12))
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
         for i, k in enumerate(items):
             tile = VoiceTile(
                 k, self.names[k], self.keys.get("voice:" + k, ""), k == self.key, k in fav, self.art(k)
@@ -589,9 +701,9 @@ class Main(QMainWindow):
             tile.customContextMenuRequested.connect(
                 lambda pos, key=k, b=tile: self.menu(key, b.mapToGlobal(pos))
             )
-            self.grid.addWidget(tile, i // 3, i % 3)
+            self.grid.addWidget(tile, i // columns, i % columns)
             self.tiles[k] = tile
-        for col in range(3):
+        for col in range(columns):
             self.grid.setColumnStretch(col, 1)
         if not items:
             msg = label(
@@ -605,7 +717,7 @@ class Main(QMainWindow):
                 "sub",
             )
             msg.setWordWrap(True)
-            self.grid.addWidget(msg, 0, 0, 1, 3)
+            self.grid.addWidget(msg, 0, 0, 1, columns)
 
     def favorite(self, key):
         favorites = self.pref.setdefault("favorites", [])
@@ -738,7 +850,7 @@ class Main(QMainWindow):
 
     def update_downloads(self, *args):
         count = len(self.candidates()) if self.watch.isChecked() else 0
-        self.inbox.setText(f"Downloads   ·   {count}" if count else "Find downloads")
+        self.inbox.setText(f"Find in Downloads ({count})…" if count else "Find in Downloads…")
 
     def find_downloads(self):
         dlg = QDialog(self)
@@ -849,7 +961,7 @@ class Main(QMainWindow):
             return
         name = self.names[self.key]
         self.current.setText(
-            self.current.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 180)
+            self.current.fontMetrics().elidedText("·   " + name, Qt.TextElideMode.ElideRight, 144)
         )
         self.banner.name.setText(
             self.banner.name.fontMetrics().elidedText(
@@ -858,21 +970,32 @@ class Main(QMainWindow):
         )
         self.banner.name.setToolTip(name)
         ai = self.key in self.paths
-        self.banner.tag.setText("LOCAL AI" if ai else "LIVE EFFECT")
+        self.banner.tag.setText("AI VOICE" if ai else "BUILT-IN VOICE")
         if ai:
             data = metadata(self.paths[self.key])
-            self.banner.info.setText(f"RVC v2   /   {data['rate'] // 1000} kHz   /   DirectML")
+            self.banner.info.setText("Runs on this PC")
+            self.banner.setToolTip(f"RVC v2    ·    {data['rate'] // 1000} kHz    ·    DirectML")
             self.controls["strength"][0].setEnabled(bool(data.get("index")))
             self.groups["strength"].setToolTip(
                 "Retrieval index available" if data.get("index") else "No retrieval index attached"
             )
         else:
             self.banner.info.setText(
-                "Custom chain" if self.key == "custom" else "Built-in   /   10 ms blocks"
+                {
+                    "natural": "Your own voice",
+                    "robot": "Metallic buzz",
+                    "radio": "Lo-fi broadcast",
+                    "high": "Light and bright",
+                    "deep": "Lower and warmer",
+                    "demonic": "Dark and distorted",
+                    "helium": "Extra high pitch",
+                    "echo": "Repeating delay",
+                    "megaphone": "Loudspeaker effect",
+                    "custom": "Combine up to 4 effects",
+                }.get(self.key, "Live effect")
             )
-        self.groups["strength"].setVisible(ai)
-        self.groups["mix"].setVisible(not ai)
-        self.extra.setVisible(self.key in ("radio", "demonic", "robot", "megaphone", "custom", "echo"))
+            self.banner.setToolTip("Processes 10 ms at a time")
+        self.show_tuning()
 
     def change_buffer(self):
         if self.live or self.pending:
@@ -916,7 +1039,7 @@ class Main(QMainWindow):
         for k, (slider, txt) in self.controls.items():
             n = slider.value()
             txt.setText(
-                f"{n:+} st"
+                (f"{n:+} semitones" if n else "Original")
                 if k == "pitch"
                 else (f"{n} dB" if n > -90 else "Off")
                 if k == "gate_db"
@@ -978,6 +1101,17 @@ class Main(QMainWindow):
             self.stop_clips()
         self.save()
         self.sync()
+        if not self.pending and self.runtime:
+            self.status.setText(self.ready_message())
+
+    def ready_message(self):
+        if self.mic.currentData() is None:
+            return "Choose a microphone in Settings."
+        if self.monitor.currentData() is None:
+            return "Choose headphones in Settings."
+        if len(self.cable) != 2:
+            return "Set up VB-CABLE in Settings to send."
+        return "Your microphone is off."
 
     def scan(self):
         import sounddevice as sd
@@ -1035,6 +1169,8 @@ class Main(QMainWindow):
         self.hint.setStyleSheet("color:#ffb780;" if routed_to_cable else "")
         self.tabs.button(3).setText("Settings  !" if routed_to_cable else "Settings")
         self.sync()
+        if self.runtime and not self.pending:
+            self.status.setText(self.ready_message())
 
     def sync(self):
         busy = self.pending is not None
@@ -1047,7 +1183,7 @@ class Main(QMainWindow):
         self.check.setEnabled(ready and self.monitor.currentData() is not None and not active)
         self.mute.setEnabled(active)
         self.stop.setEnabled(active or bool(self.board.active))
-        self.clip_stop.setVisible(bool(self.board.active))
+        self._pad_state = (bool(self.board.active), bool(self.board.active_for("send")))
         self.buffer.setEnabled(not active and not busy)
         self.optimize.setEnabled(
             not active and not busy and bool(self.runtime) and self.key in getattr(self, "paths", {})
@@ -1061,8 +1197,8 @@ class Main(QMainWindow):
             item.setEnabled(not active)
         self.preview.setChecked(active and not self.sending)
         self.send.setChecked(active and self.sending)
-        self.preview.setText("End preview" if self.preview.isChecked() else "Preview in headphones")
-        self.send.setText("End send" if self.send.isChecked() else "Send to Discord")
+        self.preview.setText("Stop preview" if self.preview.isChecked() else "Preview")
+        self.send.setText("Stop sending" if self.send.isChecked() else "Send to Discord")
         text, color = ("Ready" if self.runtime else "Idle", "#bdbfcf")
         if busy:
             text, color = "Preparing", "#c4afff"
@@ -1073,7 +1209,26 @@ class Main(QMainWindow):
                 if self.sending and self.board.active_for("send"):
                     text = "Clips live"
         self.state.setText(text)
-        self.state.setStyleSheet(f"background:#282c37;color:{color};")
+        self.state.setStyleSheet(f"color:{color};")
+        self.state.setToolTip("Press Esc in this window to stop everything.")
+        self.current.setVisible(self.pages.currentIndex() != 0)
+        self.meter_strip.setVisible(active)
+        self.mute.setVisible(active)
+        self.hear.setVisible(active and self.sending)
+        self.stop.setVisible(bool(self.board.active) and not active and self.pages.currentIndex() != 1)
+        self.clip_stop.setVisible(bool(self.board.active) and active and self.pages.currentIndex() != 1)
+        self.fine.setEnabled(bool(self.runtime))
+        self.status.setVisible(not active or busy or bool(self.live.muted))
+        if not active:
+            if self.runtime and self.key in getattr(self, "paths", {}):
+                timings = self.runtime.timings
+                self.diagnostics.setText(
+                    f"AI warmup averaged {sum(timings) / len(timings):.0f} ms per {self.block_ms} ms block. This excludes device and network delay."
+                )
+            else:
+                self.diagnostics.setText(
+                    "Choose an AI voice to enable Auto-tune. Built-in effects use 10 ms blocks."
+                )
         self.preview.setToolTip("Only play in physical headphones. Check Settings if unavailable.")
         self.send.setToolTip(
             "Send the mix through CABLE Input. Discord should listen to CABLE Output."
@@ -1100,11 +1255,7 @@ class Main(QMainWindow):
         if key in EFFECTS:
             rt = EffectRuntime(key, self.pref.get(key, {}).get("params"))
             self.activate(key, rt)
-            self.status.setText(
-                "Preview in headphones first. Only Send routes the mix to Discord."
-                if not self.live
-                else "Effect changed."
-            )
+            self.status.setText(self.ready_message() if not self.live else "Effect changed.")
         else:
             path = self.paths[key]
             if (
@@ -1114,7 +1265,7 @@ class Main(QMainWindow):
                 and self.cached.proc.is_alive()
             ):
                 self.activate(key, self.cached)
-                self.status.setText("Voice ready.")
+                self.status.setText(self.ready_message())
                 return
             if not self.runtime:
                 self.banner.name.setText(self.names[key][:22])
@@ -1242,8 +1393,7 @@ class Main(QMainWindow):
                     else "Try a larger buffer in Settings."
                 )
                 self.status.setText(
-                    data.get("warning")
-                    or f"Warmup averaged {avg} ms per {self.block_ms} ms block.  {hint}"
+                    data.get("warning") or (self.ready_message() if avg < self.block_ms else hint)
                 )
             elif "choices" in result:
                 name, ok = QInputDialog.getItem(
@@ -1307,7 +1457,7 @@ class Main(QMainWindow):
 
     def headphone_mix(self, out, frames, timing, status):
         out.fill(0)
-        out[:] = self.board.render(frames, "local").clip(-0.98, 0.98)[:, None]
+        out[:] = limit_mix(self.board.render(frames, "local"))[:, None]
 
     def close_idle(self):
         if self.idle:
@@ -1351,7 +1501,7 @@ class Main(QMainWindow):
             )
             self.mute.setChecked(stay_muted)
             self.mute.setText("Unmute mic" if stay_muted else "Mute mic")
-            self.status.setText("Muted" if stay_muted else "Starting microphone…")
+            self.status.setText("Clips can still play." if stay_muted else "Starting microphone…")
         except Exception as exc:
             self.live = None
             self.status.setText(str(exc)[:180])
@@ -1361,7 +1511,7 @@ class Main(QMainWindow):
         if self.live:
             self.live.mute(checked)
             self.mute.setText("Unmute mic" if checked else "Mute mic")
-            self.status.setText("Mic muted. Soundboard is still active." if checked else "Resuming…")
+            self.status.setText("Clips can still play." if checked else "Resuming…")
             self.sync()
 
     def disarm(self):
@@ -1371,7 +1521,7 @@ class Main(QMainWindow):
         if self.live:
             self.live.stop()
             self.live = None
-            self.status.setText("Stopped. Microphone released.")
+            self.status.setText(self.ready_message())
         self.mute.setChecked(False)
         self.mute.setText("Mute mic")
         self.sync()
@@ -1385,7 +1535,10 @@ class Main(QMainWindow):
         if self.idle and (not self.board.active or not self.idle.active):
             self.board.stop_route("local")
             self.close_idle()
-        if self.clip_stop.isHidden() == bool(self.board.active):
+        if getattr(self, "_pad_state", None) != (
+            bool(self.board.active),
+            bool(self.board.active_for("send")),
+        ):
             self.sync()
         while not self.messages.empty():
             self.status.setText(self.messages.get())
@@ -1412,9 +1565,11 @@ class Main(QMainWindow):
             ms = sum(live.times) / len(live.times)
             duration = self.block_ms if self.key in self.paths else 10
             info = "Sending to CABLE Input" if self.sending else "Headphones only"
-            self.status.setText(
+            message = (
                 f"{info}    ·    {ms:.1f} ms per {duration} ms block    ·    {live.misses} dropouts"
             )
+            self.diagnostics.setText(message)
+            self.meter_strip.setToolTip(message)
         if live or self.banner.level:
             self.banner.level = min(1.0, vals[1] * 3)
             self.banner.phase += 0.19
